@@ -1,0 +1,102 @@
+{
+  "schema_version": "1",
+  "task_id": "P12-10",
+  "kind": "pass_to_pass",
+  "authored_by": {
+    "role": "L1"
+  },
+  "base_sha": "315239ab99f7751da9908021342bf723705fe131",
+  "commit_sha": "315239ab99f7751da9908021342bf723705fe131",
+  "command": {
+    "argv": ["pnpm", "test:unit"],
+    "timeout_seconds": 1200
+  },
+  "files": [
+    {
+      "path": "packages/core/src/proc/processing.int.test.ts",
+      "sha256": "3ff6a29da4a559ec8ac51728439e2fac9503452497740b4c00e1518318b50ec9"
+    },
+    {
+      "path": "packages/core/src/proc/knowledge-repair.int.test.ts",
+      "sha256": "48b4aed1c1bebce92f6d3e1c2bdf5f1b263fda4714a2ab15baf9face9e78319a"
+    },
+    {
+      "path": "packages/core/src/eval/lesson-review-service.int.test.ts",
+      "sha256": "c48c8d6cd71880315e4bb3ec2f2c486b9cb5d336a1dafbdc06db6f29ea04552d"
+    },
+    {
+      "path": "packages/core/src/priv/media.int.test.ts",
+      "sha256": "1230f27482b970c367137180213f7f9d1197b878e0e800bc7bf522ba61fad317"
+    },
+    {
+      "path": "packages/core/src/proc/steps/runtime.test.ts",
+      "sha256": "44aa4a1e074354d1a7387d812ccb6861720e07b58ae248e2ad55edadb32e00a5"
+    },
+    {
+      "path": "packages/core/src/proc/maintenance.test.ts",
+      "sha256": "af8cb3b1ca7d5306d5695fbf8ccd3d38b58a08bf109b2ee44bc92d6a3a14f1a0"
+    },
+    {
+      "path": "packages/core/src/ops/admin-tasks.test.ts",
+      "sha256": "53168072d8bcaf649c2fa2041591249c87f4b498a3ed204b849915d72151496e"
+    },
+    {
+      "path": "packages/core/src/proc/step-authority.int.test.ts",
+      "sha256": "806f2616679ca5f1c5b6788088a1f5d60f9bd154588b33098aa72eaf2640f81a"
+    },
+    {
+      "path": "packages/core/src/proc/capture-transcription.int.test.ts",
+      "sha256": "1304515a18e67b1c7002114092784b67d5a489443d853ce4626c51a72780abf1"
+    },
+    {
+      "path": "packages/core/src/proc/voice-processing.int.test.ts",
+      "sha256": "fa451c21bd93638c7984b5c55c67f24d4e9e6dfbf721db468f4b4fe4cd12e7b7"
+    },
+    {
+      "path": "packages/core/src/proc/continuation-owner.int.test.ts",
+      "sha256": "deca7b6433f9d39114b928927b37be91f1178e92f76d69c855567829597d54e4"
+    },
+    {
+      "path": "packages/core/src/proc/aux-continuation-owner.int.test.ts",
+      "sha256": "ad7c19d7103a27ab229a1a82a53e8644ea119f5d7d79bf5398ea73d19174f0f7"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TP-1",
+      "file": "packages/core/src/proc/steps/runtime.test.ts",
+      "maps_to_criteria": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-4",
+        "AC-5",
+        "AC-6",
+        "AC-7",
+        "AC-8",
+        "AC-9",
+        "AC-10",
+        "AC-11",
+        "AC-12",
+        "AC-13",
+        "AC-14",
+        "AC-15",
+        "AC-16",
+        "AC-17",
+        "AC-18",
+        "AC-19",
+        "AC-20",
+        "AC-21",
+        "AC-22",
+        "AC-23",
+        "AC-24",
+        "AC-25",
+        "AC-26",
+        "AC-27",
+        "AC-28",
+        "AC-29"
+      ],
+      "name": "The unit suite is green on head, including the unchanged locked unit tests packages/core/src/proc/steps/runtime.test.ts, packages/core/src/proc/maintenance.test.ts and packages/core/src/ops/admin-tasks.test.ts and the new packages/core/src/proc/settings.test.ts. TP-1 covers the unit command only and claims no int run. The int matrix below runs in CI test:int on the same head and is judged per name (file, result, no skip) before the paid reviews; all in packages/core/src/proc/cost-reconcile.int.test.ts unless noted. Positive closes (switch on; one cost row at the hold maximum and currency, hold closed, attempt, run and asset unchanged, no hook, second reconcile changes nothing. Late outcomes preserve the existing return/rejection and accounting behavior, create no second cost row, and emit exactly the applicable AC-4 event: provider_settle_after_hold_closed for the permitted settle path, or provider_result_after_hold_closed after a refused response rolls back.): P1 run cancelled during dispatch; P2 session deleted during dispatch; P3 job failed on its last try, run needs_input; P4 job row purged with the real finish and purge chain, in processing, needs_input and cancelled; P5 hold from yesterday in this month and hold from last month: day, month and session totals are equal before and after the close, the operator reserved amount goes down and the estimated row lands in the hold's own month; P6 amount and currency of the hold kept after the currency setting changed; P7 owner shape on seeded legacy input: speech auxiliary run in needs_input, attempt uncertain with a real open hold and a real claim, owning job ended, and the same after a real finish, purge and FK; P9 natural shape with no seeded data: attempt started with an open hold built by the real chain, in needs_input and in cancelled, with the job row ended and after a real purge; P8 final combination for proc.process, proc.capture_transcription, proc.voice_analysis and the speech auxiliary run: a live owner's hold stays open, then the normal settle closes it. Negative controls (no close, no row, no new log): N1 switch off with the same data; N2 reconcile job without authority, also for an old hold; N3 seeded legacy input with a cleared pointer and a real live continuation job keeps the hold open, in needs_input and in cancelled; N4 eval lesson review run excluded while a proc attempt of the same shape closes; N5 a live job's attempt is untouched and its normal settle closes it. Logs (switch on only, origin-neutral, finishProviderStep result, rows and errors unchanged): L1 after a reconcile close; L2 after an existing dispatch close; L3 both with the switch off write no log; L4 a provider result refused after the close writes one provider_result_after_hold_closed; L5 a fresh observer with no cache or in-memory marker on the same committed records makes the same log decision, with a positive and a negative control (not recovery after process death); L6 one response is never logged twice and a plain refusal without the three-part record gets no new log. Transactions: T1 failure after the run and hook transaction and before the money close, the next run closes with no notification or hook; T2 money rollback after selection, the next run closes; T3 an owner or authority change between selection and write is refused inside the money transaction; T4 zero updated rows never count as success; C1 two concurrent reconciles write one row and one close; S1 the record shape is recognised only from all three parts. In packages/core/src/proc/ended-job-reconcile.int.test.ts the switch-on close is added and the three existing tests stay unchanged, including one notification after a second reconcile. The twelve locked files, including the two part A files, stay unchanged and green in the same CI run."
+    }
+  ]
+}
