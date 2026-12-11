@@ -1,0 +1,92 @@
+{
+  "schema_version": "1",
+  "task_id": "P12-13",
+  "kind": "pass_to_pass",
+  "authored_by": {
+    "role": "L1"
+  },
+  "base_sha": "ae860f0b4e104a81c35c5dfee1fa4c84d8a0bcc9",
+  "commit_sha": "ae860f0b4e104a81c35c5dfee1fa4c84d8a0bcc9",
+  "command": {
+    "argv": ["pnpm", "test:unit"],
+    "timeout_seconds": 1200
+  },
+  "files": [
+    {
+      "path": "packages/core/src/plt/jobs.test.ts",
+      "sha256": "faac0603fa8cb3059fe56ea223df02209ab07aa27e608109412688d1942753a0"
+    },
+    {
+      "path": "packages/core/src/plt/claim-barrier.int.test.ts",
+      "sha256": "37af95ca78d3fad84e1ea8991da76a4c7eccbfdc99cdef6eeb82cfa58046e704"
+    },
+    {
+      "path": "packages/core/src/plt/lease-generation.int.test.ts",
+      "sha256": "b16205f39f63a4a57c23984eadb28d126a61364b0ea6ba4dc9916078e06cfa05"
+    },
+    {
+      "path": "apps/web/src/server/jobs.test.ts",
+      "sha256": "c3351036060792e1af3db2c87273e03602223b72bfddb43e8e99845a088f1413"
+    },
+    {
+      "path": "apps/web/src/server/jobs-wake.test.ts",
+      "sha256": "805350f35b2ff28b850be34dd08553ed7b2ef2600151edf75352a42fd9db0dd6"
+    },
+    {
+      "path": "apps/web/src/server/jobs.int.test.ts",
+      "sha256": "bd2a37e07b7a2902191c10de2d2c99951a61e8b954f171d749fe6bb29b2195d8"
+    },
+    {
+      "path": "apps/web/src/server/preview-mode.test.ts",
+      "sha256": "8e3d3b249ef7797fe7a4bbdd3dc043bfd2149be2ea55fc3eaeaecaa9f8ef56bf"
+    },
+    {
+      "path": "apps/web/src/proxy.preview.test.ts",
+      "sha256": "66bad5f0915577b31c56064f05199d5eabe8ccb99852b41214b0e8a7a244ab1f"
+    },
+    {
+      "path": "apps/web/src/server/route-coverage.test.ts",
+      "sha256": "418dc769be912b401ddc57a6bc0fca3e14b6c7515ba1d3420350f43b62ed6cf8"
+    },
+    {
+      "path": "apps/web/src/next-config.test.ts",
+      "sha256": "a95051f9dc4bf8c1277a773edf5f104f430af0d6c7cf62c4579821c878f21cba"
+    },
+    {
+      "path": "tools/schema-version/build.test.ts",
+      "sha256": "91f382ae31bd11651089aecd2cfd55f59154a2d7acbd03e2977290611b76a5a4"
+    },
+    {
+      "path": "tools/env-example.test.ts",
+      "sha256": "254c4f3a33ab1e9624dccf29370551ab1db2ba42f214a14da158982e61d1387b"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TP-1",
+      "file": "apps/web/src/server/jobs.test.ts",
+      "maps_to_criteria": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-4",
+        "AC-5",
+        "AC-6",
+        "AC-7",
+        "AC-8",
+        "AC-9",
+        "AC-10",
+        "AC-11",
+        "AC-12",
+        "AC-13",
+        "AC-14",
+        "AC-15",
+        "AC-16",
+        "AC-17",
+        "AC-18",
+        "AC-19"
+      ],
+      "name": "The unit suite is green on head, including the twelve locked files above, unchanged. TP-1 covers the unit command only and claims no int run and no build. Judged per name on the same head, in CI, before the paid reviews (no skip): (1) generator: committed file equals the no-identifier output; rewrite in every branch; write error exits non-zero (AC-2). (2) contract in three points, both modes: generated value, public health field, actual build argument at runDueJobs from the Cron handler, from runJobsSoon and through both wake hand-ons (AC-3, AC-4). (3) health: public body with build, no-store, request id; deep body unchanged; cold-start probe test with no database call (AC-5, AC-6). (4) joint state table: all ten rows for both tools, equal detection; the row 'signal one absent, adapter present, valid commit' gives release mode and passes; the 'no platform signal' rows are judged twice with the same input: with the positive local or CI identification they give no-identifier mode, without it the generator exits non-zero with the separate reason 'build context not recognised' and writes no no-identifier output; a marker the platform also sets is not an identification; an empty argument or value for a signal reads as absent; the locked tools/env-example.test.ts stays green unchanged (AC-7, AC-13 g, AC-13 i). (5) runner-context list and wiring table: known members present, exclusions carry reasons, every reachable claim path of every member is wired to the generated value or set aside with a checked reason of no reach, sha256 stable for the same input (AC-4, AC-8). (6) checker rules one to eight with the named negative cases a to f and j of AC-13, including a runner output outside the list without the value marker; an output outside the list that only carries the bundled definition of a claim destination, with no path from its entrypoint to a call, is not a discovery and passes; a listed output with a correct marker whose reachable claim path gives no value, and again a value from another source, fails with that path named; the evaluateAuxiliaryProvider helper with no caller in the release domain passes with its written exclusion and fails once a caller is added in the fixture (AC-9, AC-13). (7) stage A in a fixture: failure rejects onBuildComplete and the delegate is not called; stage C on local output, failing with its own reason when release mode has no stage A record of the same run (AC-10, AC-13 e, AC-13 h). (8) freshness: rerun with a previous valid file, changed input, no-identifier branch, write error; order as in AC-10: generation before any use of the generated file, stage A before the delegate, stage C at the end of the chain (AC-11). (9) record: ten parts, four links, pass only after all rules of the stage (AC-12). (10) CI on the same head: lint, typecheck, boundaries, test:unit, test:int, build, client-bundle check green; stage C passes in no-identifier mode on the real build output (AC-14). (11) end-to-end smoke on the same head: apps/web/e2e/smoke.spec.ts with the new public body; apps/web/e2e/smoke/release.smoke.ts updated in the same PR and not run against the users' environment by this Task (AC-5). (12) documents: route table and probe rule in the runbook; no ADR change (AC-15, AC-16, AC-17). (13) delivery report with the three owner-side lists on the final head (AC-18). AC-19 is judged outside the Job: green CI on the same head, the structural look at the PR head, and the Preview trial result."
+    }
+  ]
+}
