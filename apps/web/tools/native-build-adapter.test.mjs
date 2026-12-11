@@ -26,11 +26,14 @@ test("the deployment adapter receives native links, libraries and models before 
   // PERF-01: a page that only loads the PDF package metadata receives no Canvas.
   const metadataOnly = output({ metadata: pdf.pdfMetadata });
   let packaged = false;
+  let checked = false;
   const adapter = createNativeBuildAdapter(
     {
       name: "fixture packager",
       modifyConfig: (config) => ({ ...config, delegatedConfiguration: true }),
       onBuildComplete(ctx) {
+        // P12-13: the build identifier stage A runs before the delegate packages anything.
+        assert.equal(checked, true);
         packaged = true;
         for (const source of pdf.files)
           assert.equal(
@@ -59,6 +62,10 @@ test("the deployment adapter receives native links, libraries and models before 
       },
     },
     { pdf: async () => pdf, voice: async () => voice },
+    // Stage A itself is tested in tools/build-id/stage-a.test.ts, which CI runs.
+    async () => {
+      checked = true;
+    },
   );
   const modified = await adapter.modifyConfig({}, { projectDir });
   assert.equal(modified.delegatedConfiguration, true);

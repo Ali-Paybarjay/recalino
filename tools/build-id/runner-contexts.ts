@@ -1,0 +1,761 @@
+// P12-13 AC-8: the runner-context list, taken from the import graph of the commit's source, not
+// from markers in the build output. From the release entries (app route and page files) to the
+// claim destinations (runDueJobs, claimJobs): every call site of a destination in code the
+// entries reach is listed with the source of its build value, and every entry that reaches a
+// claim path becomes a member whose build output must carry the identifier.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, posix } from "node:path";
+import ts from "typescript";
+import { canonicalJson, METHOD, ROOT, sha256 } from "./common.ts";
+
+export const APP_DIR = "apps/web/src/app";
+export const HEALTH_ENTRY = "apps/web/src/app/api/health/route.ts";
+export const GENERATED_MODULE = "apps/web/src/server/build-id.generated.ts";
+export const DESTINATION_MODULE = "packages/core/src/plt/jobs.ts";
+export const DESTINATIONS = ["runDueJobs", "claimJobs"] as const;
+export const RUNNER_BUILD = { module: "apps/web/src/server/jobs.ts", name: "runnerBuild" };
+const CORE_PACKAGE = "packages/core";
+
+/** Repository-relative reads, so tests can analyse an in-memory tree. */
+export interface SourceTree {
+  read(path: string): string | undefined;
+  /** Every file below a directory, repository-relative. */
+  list(directory: string): string[];
+}
+
+export function diskTree(root = ROOT): SourceTree {
+  return {
+    read(path) {
+      try {
+        return statSync(join(root, path)).isFile()
+          ? readFileSync(join(root, path), "utf8")
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    list(directory) {
+      const found: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+          const path = posix.join(dir, entry.name);
+          if (entry.isDirectory()) walk(path);
+          else found.push(path);
+        }
+      };
+      walk(directory);
+      return found;
+    },
+  };
+}
+
+interface Origin {
+  module: string;
+  /** A top-level name of `module`, or "*" for the module namespace. */
+  name: string;
+}
+
+interface Binding {
+  /** null: a package outside the analysed source. */
+  module: string | null;
+  name: string;
+}
+
+interface ParsedModule {
+  path: string;
+  text: string;
+  source: ts.SourceFile;
+  imports: Map<string, Binding>;
+  localExports: Map<string, string>;
+  reexports: Map<string, Binding>;
+  starExports: string[];
+  deps: Set<string>;
+  /** Import or require specifiers that are not a string literal: a path this analysis cannot follow. */
+  unresolvedDynamic: number[];
+  /** Workspace specifiers that name no source file. */
+  unresolved: string[];
+  topLevel: Map<string, ts.Node>;
+}
+
+export type WiringResult = "connected" | "set aside" | "unconnected";
+
+export interface ClaimSite {
+  site: string;
+  destination: (typeof DESTINATIONS)[number];
+  /** The top-level function around the call; null at module level. */
+  enclosing: string | null;
+  call: boolean;
+  build: string;
+  result: WiringResult;
+  reason: string;
+}
+
+export interface WiringRow extends ClaimSite {
+  member: string;
+  /** The import path from the member's entry to the module of the call. */
+  route: string[];
+}
+
+export interface Member {
+  entry: string;
+  kind: "runner" | "health";
+  /** The build output's page key, as in .next/server/app-paths-manifest.json. */
+  output: string;
+}
+
+export interface RunnerList {
+  version: 1;
+  method: string;
+  source: { modules: number; sha256: string };
+  members: Member[];
+  wiring: WiringRow[];
+  exclusions: ClaimSite[];
+  failures: string[];
+  sha256: string;
+}
+
+export interface Analysis {
+  list: RunnerList;
+  /** Every module an entry reaches, the entry included. */
+  closure(entry: string): Set<string>;
+  sites: ClaimSite[];
+}
+
+const SOURCE_EXTENSIONS = [".ts", ".tsx", ".mts", ".js", ".mjs"];
+
+function lineOf(source: ts.SourceFile, node: ts.Node): number {
+  return source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+}
+
+/** "apps/web/src/app/api/jobs/run/route.ts" -> "/api/jobs/run/route". */
+export function outputKey(entry: string): string {
+  const relative = entry.slice(APP_DIR.length).replace(/\.(tsx?|jsx?)$/, "");
+  return relative === "" ? "/" : relative;
+}
+
+export function isEntry(path: string): boolean {
+  return path.startsWith(`${APP_DIR}/`) && /\/(route|page)\.(ts|tsx)$/.test(path);
+}
+
+class Graph {
+  private readonly modules = new Map<string, ParsedModule | null>();
+  private coreExports: Record<string, string> | undefined;
+
+  constructor(private readonly tree: SourceTree) {}
+
+  private corePackageExports(): Record<string, string> {
+    if (this.coreExports) return this.coreExports;
+    const text = this.tree.read(`${CORE_PACKAGE}/package.json`);
+    const exports = text ? (JSON.parse(text) as { exports?: Record<string, string> }).exports : {};
+    this.coreExports = exports ?? {};
+    return this.coreExports;
+  }
+
+  /** Repository-relative module path, null for a package outside the source, "" for data files. */
+  resolve(from: string, specifier: string): string | null {
+    if (specifier === "@recalino/core" || specifier.startsWith("@recalino/core/")) {
+      const key = `.${specifier.slice("@recalino/core".length)}`;
+      const target = this.corePackageExports()[key];
+      return target ? posix.normalize(posix.join(CORE_PACKAGE, target)) : null;
+    }
+    if (!specifier.startsWith(".")) return null;
+    const base = posix.normalize(posix.join(posix.dirname(from), specifier));
+    if (/\.(json|css|svg|png|txt|md|wasm|node)$/.test(base)) return "";
+    const candidates = [
+      base,
+      ...SOURCE_EXTENSIONS.map((extension) => base + extension),
+      ...SOURCE_EXTENSIONS.map((extension) => `${base}/index${extension}`),
+    ];
+    if (/\.m?js$/.test(base)) candidates.push(base.replace(/\.m?js$/, ".ts"));
+    for (const candidate of candidates)
+      if (
+        SOURCE_EXTENSIONS.some((ext) => candidate.endsWith(ext)) &&
+        this.tree.read(candidate) !== undefined
+      )
+        return candidate;
+    return null;
+  }
+
+  get(path: string): ParsedModule | null {
+    if (this.modules.has(path)) return this.modules.get(path) ?? null;
+    const text = this.tree.read(path);
+    const parsed = text === undefined ? null : this.parse(path, text);
+    this.modules.set(path, parsed);
+    return parsed;
+  }
+
+  private parse(path: string, text: string): ParsedModule {
+    const kind = path.endsWith("x")
+      ? ts.ScriptKind.TSX
+      : path.endsWith("js")
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS;
+    const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, kind);
+    const module: ParsedModule = {
+      path,
+      text,
+      source,
+      imports: new Map(),
+      localExports: new Map(),
+      reexports: new Map(),
+      starExports: [],
+      deps: new Set(),
+      unresolvedDynamic: [],
+      unresolved: [],
+      topLevel: new Map(),
+    };
+    const dependency = (specifier: string): string | null => {
+      const resolved = this.resolve(path, specifier);
+      if (resolved) module.deps.add(resolved);
+      // A relative path that names no file is a path this analysis cannot follow.
+      else if (
+        resolved === null &&
+        (specifier.startsWith(".") || specifier.startsWith("@recalino/"))
+      )
+        module.unresolved.push(specifier);
+      return resolved || null;
+    };
+    const exported = (node: ts.Node) =>
+      ts.canHaveModifiers(node) &&
+      (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    const isDefault = (node: ts.Node) =>
+      ts.canHaveModifiers(node) &&
+      (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+    for (const statement of source.statements) {
+      if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
+        const target = dependency(statement.moduleSpecifier.text);
+        const clause = statement.importClause;
+        if (!clause || clause.isTypeOnly) continue;
+        if (clause.name) module.imports.set(clause.name.text, { module: target, name: "default" });
+        const bindings = clause.namedBindings;
+        if (bindings && ts.isNamespaceImport(bindings))
+          module.imports.set(bindings.name.text, { module: target, name: "*" });
+        if (bindings && ts.isNamedImports(bindings))
+          for (const element of bindings.elements)
+            if (!element.isTypeOnly)
+              module.imports.set(element.name.text, {
+                module: target,
+                name: (element.propertyName ?? element.name).text,
+              });
+      } else if (ts.isExportDeclaration(statement)) {
+        if (statement.isTypeOnly) continue;
+        const target =
+          statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
+            ? dependency(statement.moduleSpecifier.text)
+            : undefined;
+        const clause = statement.exportClause;
+        if (!clause) {
+          if (target) module.starExports.push(target);
+        } else if (ts.isNamespaceExport(clause)) {
+          module.reexports.set(clause.name.text, { module: target ?? null, name: "*" });
+        } else {
+          for (const element of clause.elements) {
+            if (element.isTypeOnly) continue;
+            const local = (element.propertyName ?? element.name).text;
+            if (target !== undefined)
+              module.reexports.set(element.name.text, { module: target, name: local });
+            else module.localExports.set(element.name.text, local);
+          }
+        }
+      } else if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+        if (statement.name) {
+          module.topLevel.set(statement.name.text, statement);
+          if (exported(statement))
+            module.localExports.set(
+              isDefault(statement) ? "default" : statement.name.text,
+              statement.name.text,
+            );
+        }
+      } else if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations)
+          for (const name of bindingNames(declaration.name)) {
+            module.topLevel.set(name, declaration);
+            if (exported(statement)) module.localExports.set(name, name);
+          }
+      } else if (ts.isEnumDeclaration(statement)) {
+        module.topLevel.set(statement.name.text, statement);
+        if (exported(statement)) module.localExports.set(statement.name.text, statement.name.text);
+      } else if (ts.isExportAssignment(statement) && ts.isIdentifier(statement.expression)) {
+        module.localExports.set("default", statement.expression.text);
+      }
+    }
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node)) {
+        const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+        const required = ts.isIdentifier(node.expression) && node.expression.text === "require";
+        if (dynamicImport || required) {
+          const [argument] = node.arguments;
+          if (argument && ts.isStringLiteralLike(argument)) dependency(argument.text);
+          else module.unresolvedDynamic.push(lineOf(source, node));
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    return module;
+  }
+
+  /** The declaration a module's export name ends at, through re-exports and star exports. */
+  resolveExport(path: string, name: string, seen = new Set<string>()): Origin | null {
+    const key = `${path}#${name}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const module = this.get(path);
+    if (!module) return null;
+    if (name === "*") return { module: path, name: "*" };
+    const local = module.localExports.get(name);
+    if (local !== undefined) {
+      const imported = module.imports.get(local);
+      return imported ? this.resolveBinding(imported, seen) : { module: path, name: local };
+    }
+    const forwarded = module.reexports.get(name);
+    if (forwarded) return this.resolveBinding(forwarded, seen);
+    if (name === "default") return null;
+    for (const star of module.starExports) {
+      const found = this.resolveExport(star, name, seen);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  resolveBinding(binding: Binding, seen = new Set<string>()): Origin | null {
+    if (binding.module === null) return null;
+    return this.resolveExport(binding.module, binding.name, seen);
+  }
+
+  /** What a free identifier of a module refers to: an import, or its own top-level name. */
+  resolveIdentifier(module: ParsedModule, name: string): Origin | null {
+    const imported = module.imports.get(name);
+    if (imported) return this.resolveBinding(imported);
+    if (module.topLevel.has(name)) return { module: module.path, name };
+    return null;
+  }
+
+  closure(entry: string): Set<string> {
+    const reached = new Set<string>();
+    const queue = [entry];
+    while (queue.length > 0) {
+      const path = queue.shift() as string;
+      if (reached.has(path)) continue;
+      const module = this.get(path);
+      if (!module) continue;
+      reached.add(path);
+      for (const dep of module.deps) if (!reached.has(dep)) queue.push(dep);
+    }
+    return reached;
+  }
+
+  /** The shortest import path from an entry to a module. */
+  route(entry: string, target: string): string[] {
+    const previous = new Map<string, string | null>([[entry, null]]);
+    const queue = [entry];
+    while (queue.length > 0) {
+      const path = queue.shift() as string;
+      if (path === target) break;
+      for (const dep of this.get(path)?.deps ?? [])
+        if (!previous.has(dep)) {
+          previous.set(dep, path);
+          queue.push(dep);
+        }
+    }
+    if (!previous.has(target)) return [];
+    const route: string[] = [];
+    for (let at: string | null = target; at !== null; at = previous.get(at) ?? null)
+      route.unshift(at);
+    return route;
+  }
+}
+
+function bindingNames(name: ts.BindingName): string[] {
+  if (ts.isIdentifier(name)) return [name.text];
+  return name.elements.flatMap((element) =>
+    ts.isOmittedExpression(element) ? [] : bindingNames(element.name),
+  );
+}
+
+/** True when an identifier is a declared name, a property name or a module specifier name. */
+function isNotAReference(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (!parent) return true;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
+  if (ts.isQualifiedName(parent)) return true;
+  if (
+    (ts.isFunctionDeclaration(parent) ||
+      ts.isFunctionExpression(parent) ||
+      ts.isClassDeclaration(parent) ||
+      ts.isClassExpression(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isParameter(parent) ||
+      ts.isBindingElement(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isGetAccessor(parent) ||
+      ts.isSetAccessor(parent) ||
+      ts.isEnumMember(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodSignature(parent) ||
+      ts.isLabeledStatement(parent) ||
+      ts.isJsxAttribute(parent)) &&
+    (parent as { name?: ts.Node }).name === node
+  )
+    return true;
+  if (ts.isBindingElement(parent) && parent.propertyName === node) return true;
+  if (
+    ts.isImportSpecifier(parent) ||
+    ts.isExportSpecifier(parent) ||
+    ts.isImportClause(parent) ||
+    ts.isNamespaceImport(parent) ||
+    ts.isNamespaceExport(parent)
+  )
+    return true;
+  if ((ts.isBreakStatement(parent) || ts.isContinueStatement(parent)) && parent.label === node)
+    return true;
+  return false;
+}
+
+interface Reference {
+  module: ParsedModule;
+  node: ts.Node;
+  origin: Origin;
+  line: number;
+  /** The call this reference is the callee of. */
+  call: ts.CallExpression | undefined;
+}
+
+function unwrap(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isAsExpression(current)
+  )
+    current = current.expression;
+  return current;
+}
+
+/** Every value reference of a module, resolved to its declaration where the analysis can. */
+function references(graph: Graph, module: ParsedModule): Reference[] {
+  const found: Reference[] = [];
+  const asCallee = (node: ts.Node): ts.CallExpression | undefined => {
+    let parent = node.parent;
+    let child: ts.Node = node;
+    while (parent && (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent))) {
+      child = parent;
+      parent = parent.parent;
+    }
+    return parent &&
+      ts.isCallExpression(parent) &&
+      unwrap(parent.expression) === unwrap(child as ts.Expression)
+      ? parent
+      : undefined;
+  };
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isTypeNode(node) ||
+      ts.isInterfaceDeclaration(node) ||
+      ts.isTypeAliasDeclaration(node) ||
+      ts.isImportDeclaration(node) ||
+      ts.isExportDeclaration(node)
+    )
+      return;
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+      const target = graph.resolveIdentifier(module, node.expression.text);
+      if (target && target.name === "*") {
+        const origin = graph.resolveExport(target.module, node.name.text);
+        if (origin)
+          found.push({
+            module,
+            node,
+            origin,
+            line: lineOf(module.source, node),
+            call: asCallee(node),
+          });
+        return;
+      }
+    }
+    if (ts.isIdentifier(node) && !isNotAReference(node)) {
+      const origin = graph.resolveIdentifier(module, node.text);
+      if (origin && origin.name !== "*")
+        found.push({
+          module,
+          node,
+          origin,
+          line: lineOf(module.source, node),
+          call: asCallee(node),
+        });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(module.source);
+  return found;
+}
+
+/** The top-level declaration a node sits in: its name, or null at module level. */
+function enclosingTopLevel(
+  module: ParsedModule,
+  node: ts.Node,
+): { name: string; node: ts.Node } | null {
+  let current: ts.Node = node;
+  while (current.parent && current.parent !== module.source) current = current.parent;
+  if (ts.isFunctionDeclaration(current) && current.name)
+    return { name: current.name.text, node: current };
+  if (ts.isVariableStatement(current)) {
+    for (const declaration of current.declarationList.declarations) {
+      if (declaration.pos <= node.pos && node.end <= declaration.end && declaration.initializer) {
+        const initializer = unwrap(declaration.initializer);
+        if (
+          (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) &&
+          ts.isIdentifier(declaration.name)
+        )
+          return { name: declaration.name.text, node: declaration };
+      }
+    }
+  }
+  if (ts.isClassDeclaration(current) && current.name)
+    return { name: current.name.text, node: current };
+  return null;
+}
+
+function contains(outer: ts.Node, inner: ts.Node): boolean {
+  return outer.pos <= inner.pos && inner.end <= outer.end;
+}
+
+const isDestination = (origin: Origin) =>
+  origin.module === DESTINATION_MODULE && (DESTINATIONS as readonly string[]).includes(origin.name);
+
+/** runnerBuild reads only the generated constant: no environment, no other source. */
+function runnerBuildProblem(graph: Graph): string | null {
+  const module = graph.get(RUNNER_BUILD.module);
+  const declaration = module?.topLevel.get(RUNNER_BUILD.name);
+  if (!module || !declaration || !ts.isFunctionDeclaration(declaration))
+    return `${RUNNER_BUILD.module}: no function ${RUNNER_BUILD.name}`;
+  const text = declaration.getText(module.source);
+  if (/process\.env|\benv\b/.test(text))
+    return `${RUNNER_BUILD.module}:${lineOf(module.source, declaration)}: ${RUNNER_BUILD.name} reads the environment`;
+  const readsGenerated = references(graph, module).some(
+    (reference) =>
+      reference.origin.module === GENERATED_MODULE && contains(declaration, reference.node),
+  );
+  if (!readsGenerated)
+    return `${RUNNER_BUILD.module}:${lineOf(module.source, declaration)}: ${RUNNER_BUILD.name} does not read ${GENERATED_MODULE}`;
+  return null;
+}
+
+/** The build value a destination call passes, and whether it comes from runnerBuild. */
+function buildSource(
+  graph: Graph,
+  module: ParsedModule,
+  reference: Reference,
+  enclosing: { name: string; node: ts.Node } | null,
+): { build: string; connected: boolean } {
+  const call = reference.call;
+  if (!call)
+    return { build: "not a call: the destination is passed on as a value", connected: false };
+  if (reference.origin.name === "claimJobs") {
+    // Inside runDueJobs's own definition, the claim carries that runner's options.build.
+    const owner = enclosing?.node;
+    const argument = call.arguments[5];
+    if (
+      module.path === DESTINATION_MODULE &&
+      enclosing?.name === "runDueJobs" &&
+      owner &&
+      ts.isFunctionDeclaration(owner)
+    ) {
+      const options = owner.parameters[2]?.name;
+      if (
+        argument &&
+        options &&
+        ts.isIdentifier(options) &&
+        ts.isPropertyAccessExpression(argument) &&
+        ts.isIdentifier(argument.expression) &&
+        argument.expression.text === options.text &&
+        argument.name.text === "build"
+      )
+        return {
+          build: `${options.text}.build of runDueJobs (each runDueJobs call site is checked)`,
+          connected: true,
+        };
+    }
+    return {
+      build: argument ? argument.getText(module.source) : "no build argument",
+      connected: false,
+    };
+  }
+  const options = call.arguments[2] ? unwrap(call.arguments[2]) : undefined;
+  if (!options) return { build: "no options argument", connected: false };
+  if (!ts.isObjectLiteralExpression(options))
+    return {
+      build: `options not written at the call: ${options.getText(module.source)}`,
+      connected: false,
+    };
+  let build: ts.Expression | undefined;
+  let spreadAfter = false;
+  for (const property of options.properties) {
+    if (ts.isSpreadAssignment(property)) {
+      spreadAfter = true;
+      continue;
+    }
+    const name = property.name && ts.isIdentifier(property.name) ? property.name.text : undefined;
+    if (name !== "build") continue;
+    spreadAfter = false;
+    build = ts.isPropertyAssignment(property)
+      ? property.initializer
+      : ts.isShorthandPropertyAssignment(property)
+        ? property.name
+        : undefined;
+  }
+  if (!build) return { build: "no build option", connected: false };
+  if (spreadAfter)
+    return { build: "a spread after the build option can replace it", connected: false };
+  const value = unwrap(build);
+  if (
+    ts.isCallExpression(value) &&
+    value.arguments.length === 0 &&
+    ts.isIdentifier(value.expression)
+  ) {
+    const origin = graph.resolveIdentifier(module, value.expression.text);
+    if (origin?.module === RUNNER_BUILD.module && origin.name === RUNNER_BUILD.name)
+      return { build: "runnerBuild() (the generated constant)", connected: true };
+  }
+  return { build: value.getText(module.source), connected: false };
+}
+
+export interface AnalyzeOptions {
+  tree?: SourceTree;
+  /** Extra entries (tests); the default is every route and page file below apps/web/src/app. */
+  entries?: string[];
+}
+
+export function analyzeRunnerContexts(options: AnalyzeOptions = {}): Analysis {
+  const tree = options.tree ?? diskTree();
+  const graph = new Graph(tree);
+  const entries = (options.entries ?? tree.list(APP_DIR).filter(isEntry)).sort();
+  const failures: string[] = [];
+  const closures = new Map<string, Set<string>>();
+  const domain = new Set<string>();
+  for (const entry of entries) {
+    const closure = graph.closure(entry);
+    closures.set(entry, closure);
+    for (const path of closure) domain.add(path);
+  }
+  const domainModules = [...domain].sort().map((path) => graph.get(path) as ParsedModule);
+  for (const module of domainModules) {
+    for (const line of module.unresolvedDynamic)
+      failures.push(`${module.path}:${line}: an import or require without a literal path`);
+    for (const specifier of module.unresolved)
+      failures.push(`${module.path}: cannot resolve the import "${specifier}"`);
+  }
+  const allReferences = domainModules.flatMap((module) => references(graph, module));
+  const problem = runnerBuildProblem(graph);
+  if (problem) failures.push(problem);
+
+  const sites: ClaimSite[] = [];
+  const siteModule = new Map<string, string>();
+  for (const reference of allReferences) {
+    if (!isDestination(reference.origin)) continue;
+    const module = reference.module;
+    const enclosing = enclosingTopLevel(module, reference.node);
+    const destination = reference.origin.name as ClaimSite["destination"];
+    const site = `${module.path}:${reference.line}`;
+    const source = buildSource(graph, module, reference, enclosing);
+    let result: WiringResult;
+    let reason: string;
+    if (source.connected && !problem) {
+      result = "connected";
+      reason =
+        destination === "claimJobs"
+          ? "inside runDueJobs: the claim takes runDueJobs's options.build"
+          : "build: runnerBuild(), which returns the constant of the generated file";
+    } else if (enclosing === null) {
+      result = "unconnected";
+      reason = `module-level ${reference.call ? "call" : "reference"}; build: ${source.build}`;
+    } else {
+      const callers = allReferences.filter(
+        (other) =>
+          other.origin.module === module.path &&
+          other.origin.name === enclosing.name &&
+          !(other.module === module && contains(enclosing.node, other.node)),
+      );
+      if (callers.length === 0) {
+        result = "set aside";
+        reason =
+          `${enclosing.name} (${module.path}:${lineOf(module.source, enclosing.node)}) has no reference ` +
+          `in the release domain: searched every value reference, resolved through imports, ` +
+          `re-exports, aliases and namespace access, in ${domainModules.length} modules reachable ` +
+          `from ${entries.length} route and page files; found 0. build: ${source.build}`;
+      } else {
+        result = "unconnected";
+        reason =
+          `build: ${source.build}; ${enclosing.name} is referenced from the release domain at ` +
+          callers
+            .map((other) => `${other.module.path}:${other.line}`)
+            .sort()
+            .join(", ");
+      }
+    }
+    if (result === "unconnected")
+      failures.push(`unconnected claim path ${site} (${destination}): ${reason}`);
+    sites.push({
+      site,
+      destination,
+      enclosing: enclosing?.name ?? null,
+      call: reference.call !== undefined,
+      build: source.build,
+      result,
+      reason,
+    });
+    siteModule.set(site, module.path);
+  }
+  sites.sort((a, b) => a.site.localeCompare(b.site, "en"));
+
+  const isClaimPath = (site: ClaimSite) =>
+    site.result === "unconnected" ||
+    (site.result === "connected" && site.destination === "runDueJobs");
+  const members: Member[] = [];
+  const wiring: WiringRow[] = [];
+  for (const entry of entries) {
+    const closure = closures.get(entry) as Set<string>;
+    const inside = sites.filter((site) => closure.has(siteModule.get(site.site) as string));
+    const runner = inside.some(isClaimPath);
+    if (entry === HEALTH_ENTRY) {
+      members.push({ entry, kind: "health", output: outputKey(entry) });
+      if (!closure.has(GENERATED_MODULE))
+        failures.push(`${HEALTH_ENTRY} does not reach ${GENERATED_MODULE}`);
+    }
+    if (!runner) continue;
+    members.push({ entry, kind: "runner", output: outputKey(entry) });
+    for (const site of inside)
+      wiring.push({
+        ...site,
+        member: entry,
+        route: graph.route(entry, siteModule.get(site.site) as string),
+      });
+  }
+  const exclusions = sites.filter((site) => site.result === "set aside");
+  const identity = domainModules
+    .map((module) => `${module.path}\0${sha256(module.text)}`)
+    .join("\n");
+  const body = {
+    version: 1 as const,
+    method: METHOD,
+    source: { modules: domainModules.length, sha256: sha256(identity) },
+    members,
+    wiring,
+    exclusions,
+    failures: [...new Set(failures)].sort(),
+  };
+  const list = sealList(body);
+  return { list, closure: (entry) => closures.get(entry) ?? graph.closure(entry), sites };
+}
+
+/** A list with its sha256 over the canonical JSON of everything else. */
+export function sealList(body: Omit<RunnerList, "sha256">): RunnerList {
+  return { ...body, sha256: sha256(canonicalJson(body)) };
+}
+
+/** A list document's own hash still matches its content (it was not edited after analysis). */
+export function listHashHolds(list: RunnerList): boolean {
+  const { sha256: hash, ...body } = list;
+  return sha256(canonicalJson(body)) === hash;
+}

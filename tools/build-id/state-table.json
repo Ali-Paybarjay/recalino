@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "signals": {
+    "platformFlag": "signal one: the build script passes the platform's VERCEL as --platform; present only when it is \"1\"",
+    "adapter": "signal two: the build script passes NEXT_ADAPTER_PATH as --adapter; present when it is not empty",
+    "identified": "positive local or CI identification: the build script passes GITHUB_ACTIONS as --ci-runner; present only when it is \"true\", which GitHub Actions sets on every step and the deployment platform does not; with any platform signal it is not read",
+    "input": "valid when --commit (the platform's VERCEL_GIT_COMMIT_SHA) is 40 lower-case hex characters; otherwise invalid"
+  },
+  "absent": "an empty value, or a shell reference left unexpanded (it starts with $ or %), reads as absent",
+  "reasons": {
+    "invalid_build_identifier": "ورودی شناسهٔ نامعتبر",
+    "build_context_unknown": "زمینهٔ build شناخته نشد",
+    "stage_a_not_run": "مرحلهٔ الف در این build اجرا نشد"
+  },
+  "rows": [
+    {
+      "id": "R01",
+      "platformFlag": true,
+      "adapter": true,
+      "identified": null,
+      "input": "valid",
+      "context": "release defined",
+      "mode": "release",
+      "stages": ["generate", "A", "C"],
+      "failAt": null,
+      "reason": null
+    },
+    {
+      "id": "R02",
+      "platformFlag": true,
+      "adapter": true,
+      "identified": null,
+      "input": "invalid",
+      "context": "platform",
+      "mode": null,
+      "stages": ["generate"],
+      "failAt": "generate",
+      "reason": "invalid_build_identifier"
+    },
+    {
+      "id": "R03",
+      "platformFlag": true,
+      "adapter": false,
+      "identified": null,
+      "input": "valid",
+      "context": "platform",
+      "mode": "release",
+      "stages": ["generate", "A", "C"],
+      "failAt": "C",
+      "reason": "stage_a_not_run"
+    },
+    {
+      "id": "R04",
+      "platformFlag": true,
+      "adapter": false,
+      "identified": null,
+      "input": "invalid",
+      "context": "platform",
+      "mode": null,
+      "stages": ["generate"],
+      "failAt": "generate",
+      "reason": "invalid_build_identifier"
+    },
+    {
+      "id": "R05",
+      "platformFlag": false,
+      "adapter": true,
+      "identified": null,
+      "input": "valid",
+      "context": "release defined",
+      "mode": "release",
+      "stages": ["generate", "A", "C"],
+      "failAt": null,
+      "reason": null
+    },
+    {
+      "id": "R06",
+      "platformFlag": false,
+      "adapter": true,
+      "identified": null,
+      "input": "invalid",
+      "context": "platform",
+      "mode": null,
+      "stages": ["generate"],
+      "failAt": "generate",
+      "reason": "invalid_build_identifier"
+    },
+    {
+      "id": "R07",
+      "platformFlag": false,
+      "adapter": false,
+      "identified": true,
+      "input": "valid",
+      "context": "local and CI known",
+      "mode": "no-identifier",
+      "stages": ["generate", "C"],
+      "failAt": null,
+      "reason": null
+    },
+    {
+      "id": "R08",
+      "platformFlag": false,
+      "adapter": false,
+      "identified": true,
+      "input": "invalid",
+      "context": "local and CI known",
+      "mode": "no-identifier",
+      "stages": ["generate", "C"],
+      "failAt": null,
+      "reason": null
+    },
+    {
+      "id": "R09",
+      "platformFlag": false,
+      "adapter": false,
+      "identified": false,
+      "input": "valid",
+      "context": "unknown",
+      "mode": null,
+      "stages": ["generate"],
+      "failAt": "generate",
+      "reason": "build_context_unknown"
+    },
+    {
+      "id": "R10",
+      "platformFlag": false,
+      "adapter": false,
+      "identified": false,
+      "input": "invalid",
+      "context": "unknown",
+      "mode": null,
+      "stages": ["generate"],
+      "failAt": "generate",
+      "reason": "build_context_unknown"
+    }
+  ]
+}
