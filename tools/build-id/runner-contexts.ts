@@ -141,7 +141,12 @@ class Graph {
   private readonly modules = new Map<string, ParsedModule | null>();
   private coreExports: Record<string, string> | undefined;
 
-  constructor(private readonly tree: SourceTree) {}
+  // A plain field, not a parameter property: node runs this file with type stripping only.
+  private readonly tree: SourceTree;
+
+  constructor(tree: SourceTree) {
+    this.tree = tree;
+  }
 
   private corePackageExports(): Record<string, string> {
     if (this.coreExports) return this.coreExports;

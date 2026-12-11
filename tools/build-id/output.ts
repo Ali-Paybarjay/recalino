@@ -72,7 +72,13 @@ interface ParsedFile {
 
 class OutputFiles {
   private readonly cache = new Map<string, ParsedFile | null>();
-  constructor(private readonly reader: Reader) {}
+  // A plain field, not a parameter property: node runs this file with type stripping only.
+  // A plain field, not a parameter property: node runs this file with type stripping only.
+  private readonly reader: Reader;
+
+  constructor(reader: Reader) {
+    this.reader = reader;
+  }
 
   text(path: string): string | undefined {
     return this.file(path, false)?.text;
