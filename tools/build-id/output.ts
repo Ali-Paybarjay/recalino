@@ -1,0 +1,641 @@
+// P12-13 AC-9: the checker rules on a build output. Rule 5 (the reverse rule) reads call sites of
+// the claim destinations from the output itself, not from the source graph: a destination is
+// found by a string literal that occurs only inside its definition, and a call is a call
+// expression that resolves, through scope or through the bundler's module exports, to that
+// definition. A definition alone, or a call inside a destination's own body, is not a call.
+import { realpathSync } from "node:fs";
+import { relative, sep } from "node:path";
+import ts from "typescript";
+import { COMMIT_SHA, canonicalJson, MARKER_PREFIX, PLACEHOLDER, sha256 } from "./common.ts";
+import type { RunRecord } from "./generate.ts";
+import {
+  DESTINATION_MODULE,
+  listHashHolds,
+  type RunnerList,
+  type SourceTree,
+} from "./runner-contexts.ts";
+
+/** One function of the build: an entrypoint with the executable files it loads. */
+export interface OutputUnit {
+  /** The page key, e.g. "/api/jobs/run/route". */
+  id: string;
+  group: string;
+  runtime: string;
+  entry: string;
+  /** Absolute paths of the entrypoint, its chunks and the runtime it loads; no source maps. */
+  files: string[];
+}
+
+export const CRON_OUTPUT = "/api/jobs/run/route";
+
+/** String literals that occur once in the destination module, inside one destination each. */
+export const FINGERPRINTS = {
+  runDueJobs: "job_requeued",
+  claimJobs: "Invalid job target",
+} as const;
+type Destination = keyof typeof FINGERPRINTS;
+
+/** The fingerprints still hold for this commit's source (checked on every run). */
+export function fingerprintProblems(tree: SourceTree): string[] {
+  const text = tree.read(DESTINATION_MODULE);
+  if (text === undefined) return [`${DESTINATION_MODULE}: missing`];
+  const source = ts.createSourceFile(DESTINATION_MODULE, text, ts.ScriptTarget.Latest, true);
+  const problems: string[] = [];
+  for (const [destination, literal] of Object.entries(FINGERPRINTS)) {
+    const owners: string[] = [];
+    const visit = (node: ts.Node) => {
+      if (ts.isStringLiteralLike(node) && node.text === literal) {
+        let owner: ts.Node | undefined = node.parent;
+        while (owner && !ts.isFunctionDeclaration(owner)) owner = owner.parent;
+        owners.push(owner && ts.isFunctionDeclaration(owner) ? (owner.name?.text ?? "?") : "?");
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (owners.length !== 1 || owners[0] !== destination)
+      problems.push(
+        `fingerprint "${literal}" is not unique to ${destination}: ${owners.join(", ")}`,
+      );
+  }
+  return problems;
+}
+
+export interface Reader {
+  read(path: string): string | undefined;
+}
+
+interface ParsedFile {
+  path: string;
+  text: string;
+  source: ts.SourceFile | undefined;
+}
+
+class OutputFiles {
+  private readonly cache = new Map<string, ParsedFile | null>();
+  // A plain field, not a parameter property: node runs this file with type stripping only.
+  // A plain field, not a parameter property: node runs this file with type stripping only.
+  private readonly reader: Reader;
+
+  constructor(reader: Reader) {
+    this.reader = reader;
+  }
+
+  text(path: string): string | undefined {
+    return this.file(path, false)?.text;
+  }
+
+  parsed(path: string): ts.SourceFile | undefined {
+    return this.file(path, true)?.source;
+  }
+
+  private file(path: string, parse: boolean): ParsedFile | null {
+    let file = this.cache.get(path);
+    if (file === undefined) {
+      const text = this.reader.read(path);
+      file = text === undefined ? null : { path, text, source: undefined };
+      this.cache.set(path, file);
+    }
+    if (file && parse && !file.source)
+      file.source = ts.createSourceFile(
+        path,
+        file.text,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.JS,
+      );
+    return file;
+  }
+}
+
+const isFunctionLike = (node: ts.Node): node is ts.FunctionLikeDeclaration =>
+  ts.isFunctionDeclaration(node) ||
+  ts.isFunctionExpression(node) ||
+  ts.isArrowFunction(node) ||
+  ts.isMethodDeclaration(node) ||
+  ts.isGetAccessor(node) ||
+  ts.isSetAccessor(node) ||
+  ts.isConstructorDeclaration(node);
+
+const isLiteralId = (node: ts.Node | undefined): node is ts.NumericLiteral | ts.StringLiteral =>
+  node !== undefined && (ts.isNumericLiteral(node) || ts.isStringLiteral(node));
+
+function unwrapCallee(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  for (;;) {
+    if (ts.isParenthesizedExpression(current)) current = current.expression;
+    else if (
+      ts.isBinaryExpression(current) &&
+      current.operatorToken.kind === ts.SyntaxKind.CommaToken
+    )
+      current = current.right;
+    else return current;
+  }
+}
+
+function within(outer: ts.Node, inner: ts.Node): boolean {
+  return outer.pos <= inner.pos && inner.end <= outer.end;
+}
+
+function lineOf(source: ts.SourceFile, node: ts.Node): number {
+  return source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+}
+
+function bindsName(binding: ts.BindingName, name: string): boolean {
+  if (ts.isIdentifier(binding)) return binding.text === name;
+  return binding.elements.some(
+    (element) => !ts.isOmittedExpression(element) && bindsName(element.name, name),
+  );
+}
+
+/** Names a scope node declares itself: parameters, and declarations not inside nested functions. */
+function declares(scope: ts.Node, name: string): boolean {
+  if (isFunctionLike(scope)) {
+    for (const parameter of scope.parameters) if (bindsName(parameter.name, name)) return true;
+    if (ts.isFunctionExpression(scope) && scope.name?.text === name) return true;
+  }
+  if (ts.isCatchClause(scope) && scope.variableDeclaration)
+    if (bindsName(scope.variableDeclaration.name, name)) return true;
+  const body = isFunctionLike(scope) ? scope.body : scope;
+  if (!body) return false;
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (found) return;
+    if (node !== body && (isFunctionLike(node) || ts.isClassLike(node))) {
+      const declared = ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node);
+      if (declared && node.name?.text === name) found = true;
+      return;
+    }
+    if (ts.isVariableDeclaration(node) && bindsName(node.name, name)) found = true;
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(body, visit);
+  return found;
+}
+
+function declaresBlock(node: ts.Node, name: string): boolean {
+  if (!ts.isBlock(node)) return declares(node, name);
+  return node.statements.some((statement) => {
+    if (ts.isVariableStatement(statement)) {
+      const scoped = statement.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const);
+      const list = statement.declarationList.declarations;
+      return scoped !== 0 && list.some((declaration) => bindsName(declaration.name, name));
+    }
+    const declared = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement);
+    return declared && statement.name?.text === name;
+  });
+}
+
+/**
+ * A scope between the call and the definition's scope binds the same name again. The scope's own
+ * body, and a block that holds the definition itself, do not count.
+ */
+function shadowed(call: ts.Node, scope: ts.Node, name: string, definition: ts.Node): boolean {
+  for (let current = call.parent; current && current !== scope; current = current.parent) {
+    if (current.parent === scope && ts.isBlock(current)) continue;
+    if (within(current, definition)) continue;
+    const scoping = isFunctionLike(current) || ts.isCatchClause(current) || ts.isBlock(current);
+    if (scoping && declaresBlock(current, name)) return true;
+  }
+  return false;
+}
+
+interface Definition {
+  destination: Destination;
+  file: string;
+  node: ts.Node;
+  /** The local binding, when the definition has one. */
+  name: string | undefined;
+  /** The node whose scope the binding lives in. */
+  scope: ts.Node | undefined;
+  /** The bundler module id around the definition. */
+  module: string | undefined;
+}
+
+export interface CallSite {
+  destination: Destination;
+  file: string;
+  line: number;
+}
+
+interface Factory {
+  id: string;
+  factory: ts.FunctionLikeDeclaration;
+}
+
+/** A bundler module factory: `<id>: (module, exports, require) => {...}`. */
+function asFactory(node: ts.Node): Factory | undefined {
+  if (
+    ts.isPropertyAssignment(node) &&
+    isLiteralId(node.name) &&
+    (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+  )
+    return { id: node.name.text, factory: node.initializer };
+  return undefined;
+}
+
+function moduleFactory(node: ts.Node): Factory | undefined {
+  for (let current = node.parent; current; current = current.parent) {
+    const factory = asFactory(current);
+    if (factory) return factory;
+  }
+  return undefined;
+}
+
+function factories(source: ts.SourceFile): Factory[] {
+  const found: Factory[] = [];
+  const visit = (node: ts.Node) => {
+    const factory = asFactory(node);
+    if (factory) {
+      found.push(factory);
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+function requireParam(factory: ts.FunctionLikeDeclaration): string | undefined {
+  const parameter = factory.parameters[2]?.name;
+  return parameter && ts.isIdentifier(parameter) ? parameter.text : undefined;
+}
+
+/** Export getters of a module factory: `require.d(exports, { key: () => target })`. */
+function exportGetters(
+  factory: ts.FunctionLikeDeclaration,
+): Array<{ key: string; returns: ts.Expression }> {
+  const found: Array<{ key: string; returns: ts.Expression }> = [];
+  const visit = (node: ts.Node) => {
+    const map = ts.isCallExpression(node) ? node.arguments[1] : undefined;
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "d" &&
+      node.arguments.length === 2 &&
+      map &&
+      ts.isObjectLiteralExpression(map)
+    ) {
+      for (const property of map.properties) {
+        if (!ts.isPropertyAssignment(property)) continue;
+        const named = ts.isIdentifier(property.name) || ts.isStringLiteral(property.name);
+        const key = named ? property.name.text : undefined;
+        const getter = property.initializer;
+        let returns: ts.Expression | undefined;
+        if (ts.isArrowFunction(getter) && !ts.isBlock(getter.body)) returns = getter.body;
+        else if (
+          (ts.isFunctionExpression(getter) || ts.isArrowFunction(getter)) &&
+          ts.isBlock(getter.body)
+        ) {
+          const [statement] = getter.body.statements;
+          if (statement && ts.isReturnStatement(statement) && statement.expression)
+            returns = statement.expression;
+        }
+        if (key && returns) found.push({ key, returns: unwrapCallee(returns) });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  if (factory.body) visit(factory.body);
+  return found;
+}
+
+/** The module id a `require(<id>)` call names, when the callee is the factory's require. */
+function requiredId(expression: ts.Expression, req: string | undefined): string | undefined {
+  const call = unwrapCallee(expression);
+  if (
+    req &&
+    ts.isCallExpression(call) &&
+    ts.isIdentifier(call.expression) &&
+    call.expression.text === req &&
+    call.arguments.length === 1 &&
+    isLiteralId(call.arguments[0])
+  )
+    return call.arguments[0].text;
+  return undefined;
+}
+
+/** Local names a module factory binds to `require(<id>)`. */
+function requiredModules(factory: ts.FunctionLikeDeclaration): Map<string, string> {
+  const required = new Map<string, string>();
+  const req = requireParam(factory);
+  if (!req || !factory.body) return required;
+  const visit = (node: ts.Node) => {
+    let name: string | undefined;
+    let value: ts.Expression | undefined;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      name = node.name.text;
+      value = node.initializer;
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left)
+    ) {
+      name = node.left.text;
+      value = node.right;
+    }
+    const id = value ? requiredId(value, req) : undefined;
+    if (name && id) required.set(name, id);
+    ts.forEachChild(node, visit);
+  };
+  visit(factory.body);
+  return required;
+}
+
+function definitionOf(destination: Destination, file: string, node: ts.Node): Definition {
+  let name: string | undefined;
+  let scopeFrom: ts.Node = node.parent;
+  const parent = node.parent;
+  if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text;
+  else if (parent && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
+    name = parent.name.text;
+    scopeFrom = parent.parent;
+  } else if (
+    parent &&
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ts.isIdentifier(parent.left)
+  ) {
+    name = parent.left.text;
+    scopeFrom = parent;
+  }
+  let scope: ts.Node | undefined;
+  for (let current: ts.Node | undefined = scopeFrom; current && name; current = current.parent) {
+    if (ts.isSourceFile(current) || (isFunctionLike(current) && declares(current, name))) {
+      scope = current;
+      break;
+    }
+  }
+  return { destination, file, node, name, scope, module: moduleFactory(node)?.id };
+}
+
+/** Every claim destination call in a set of output files (rule 5), with the definitions found. */
+export function findClaimCalls(
+  files: readonly string[],
+  reader: Reader | OutputFiles,
+): { calls: CallSite[]; definitions: number } {
+  const output = reader instanceof OutputFiles ? reader : new OutputFiles(reader);
+  const entries = Object.entries(FINGERPRINTS) as Array<[Destination, string]>;
+  const definitions: Definition[] = [];
+  for (const file of files) {
+    const text = output.text(file);
+    if (text === undefined) continue;
+    const hits = entries.filter(([, literal]) => text.includes(literal));
+    if (hits.length === 0) continue;
+    const visit = (node: ts.Node) => {
+      const hit = ts.isStringLiteralLike(node)
+        ? hits.find(([, literal]) => node.text === literal)
+        : undefined;
+      if (hit) {
+        let owner: ts.Node | undefined = node.parent;
+        while (owner && !isFunctionLike(owner)) owner = owner.parent;
+        if (owner) definitions.push(definitionOf(hit[0], file, owner));
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(output.parsed(file) as ts.SourceFile);
+  }
+  // Export keys of each destination, per bundler module id, followed through re-exports.
+  const exported = new Map<string, Destination>();
+  for (const definition of definitions) {
+    const factory = definition.name ? moduleFactory(definition.node)?.factory : undefined;
+    if (!factory || !definition.module) continue;
+    for (const getter of exportGetters(factory))
+      if (ts.isIdentifier(getter.returns) && getter.returns.text === definition.name)
+        exported.set(`${definition.module}#${getter.key}`, definition.destination);
+  }
+  const calls: CallSite[] = [];
+  const inDefinition = (file: string, node: ts.Node) =>
+    definitions.some((definition) => definition.file === file && within(definition.node, node));
+  // Calls through a local binding, in the definition's own scope.
+  for (const definition of definitions) {
+    const { name, scope } = definition;
+    if (!name || !scope) continue;
+    const source = output.parsed(definition.file) as ts.SourceFile;
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapCallee(node.expression);
+        if (
+          ts.isIdentifier(callee) &&
+          callee.text === name &&
+          !inDefinition(definition.file, node) &&
+          !shadowed(node, scope, name, definition.node)
+        )
+          calls.push({
+            destination: definition.destination,
+            file: definition.file,
+            line: lineOf(source, node),
+          });
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(scope);
+  }
+  // Calls through `require(<id>).<key>` in other modules; re-exports extend the map until stable.
+  const candidates = () => {
+    const ids = [...new Set([...exported.keys()].map((key) => key.split("#")[0]))];
+    return files.filter((file) => {
+      const text = output.text(file);
+      return (
+        text !== undefined &&
+        ids.some((id) => text.includes(`(${id})`) || text.includes(`("${id}")`))
+      );
+    });
+  };
+  for (let size = -1; size !== exported.size; ) {
+    size = exported.size;
+    for (const file of candidates()) {
+      for (const factory of factories(output.parsed(file) as ts.SourceFile)) {
+        const required = requiredModules(factory.factory);
+        for (const getter of exportGetters(factory.factory)) {
+          const target = getter.returns;
+          if (!ts.isPropertyAccessExpression(target) || !ts.isIdentifier(target.expression))
+            continue;
+          const id = required.get(target.expression.text);
+          const destination = id ? exported.get(`${id}#${target.name.text}`) : undefined;
+          if (destination) exported.set(`${factory.id}#${getter.key}`, destination);
+        }
+      }
+    }
+  }
+  for (const file of candidates()) {
+    const source = output.parsed(file) as ts.SourceFile;
+    for (const factory of factories(source)) {
+      const required = requiredModules(factory.factory);
+      const req = requireParam(factory.factory);
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node)) {
+          const callee = unwrapCallee(node.expression);
+          let destination: Destination | undefined;
+          if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+            let key: string | undefined;
+            if (ts.isPropertyAccessExpression(callee)) key = callee.name.text;
+            else if (ts.isStringLiteralLike(callee.argumentExpression))
+              key = callee.argumentExpression.text;
+            const object = unwrapCallee(callee.expression);
+            const id = ts.isIdentifier(object)
+              ? required.get(object.text)
+              : requiredId(object, req);
+            if (id && key) destination = exported.get(`${id}#${key}`);
+          }
+          if (destination && !inDefinition(file, node))
+            calls.push({ destination, file, line: lineOf(source, node) });
+        }
+        ts.forEachChild(node, visit);
+      };
+      if (factory.factory.body) visit(factory.factory.body);
+    }
+  }
+  const unique = new Map(
+    calls.map((call) => [`${call.file}:${call.line}:${call.destination}`, call]),
+  );
+  return { calls: [...unique.values()], definitions: definitions.length };
+}
+
+/** Marker string literals in executable code (comments, regular expressions and maps not counted). */
+export function markerValues(path: string, reader: Reader | OutputFiles): string[] {
+  const output = reader instanceof OutputFiles ? reader : new OutputFiles(reader);
+  const text = output.text(path);
+  if (text === undefined || !text.includes(MARKER_PREFIX)) return [];
+  const values: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isStringLiteralLike(node) && node.text.startsWith(MARKER_PREFIX))
+      values.push(node.text.slice(MARKER_PREFIX.length));
+    ts.forEachChild(node, visit);
+  };
+  visit(output.parsed(path) as ts.SourceFile);
+  return values;
+}
+
+export interface CheckInput {
+  list: RunnerList;
+  run: RunRecord;
+  /** The generated module as it is now on disk. */
+  generatedText: string | undefined;
+  outputs: OutputUnit[];
+  unknownGroups: string[];
+  reader: Reader;
+  /** The source checks of the destination fingerprints (fingerprintProblems). */
+  fingerprintProblems: string[];
+  /** Relative paths in the mapping are taken from this directory. */
+  baseDir: string;
+}
+
+export interface CheckResult {
+  ok: boolean;
+  reasons: string[];
+  outputsChecked: number;
+  markerOccurrences: number;
+  mappingSha256: string;
+  calls: CallSite[];
+}
+
+interface MappingRow {
+  member: string;
+  output: string;
+  entrypoint: string;
+  files: string[];
+}
+
+/** Rules one to eight of AC-9 on one set of outputs. */
+export function checkOutputs(input: CheckInput): CheckResult {
+  const reasons: string[] = [];
+  const { list, run } = input;
+  const files = new OutputFiles(input.reader);
+  const rel = (path: string) => relative(input.baseDir, path).split(sep).join("/");
+  // Rule 8 first: the list and its wiring table are the ones of this commit, and fully wired.
+  if (!listHashHolds(list)) reasons.push("list_hash_mismatch");
+  if (list.sha256 !== run.listSha256) reasons.push("list_differs_from_generator");
+  for (const failure of list.failures) reasons.push(`unconnected: ${failure}`);
+  for (const row of list.wiring)
+    if (row.result === "unconnected") reasons.push(`unconnected_path: ${row.member} ${row.site}`);
+  reasons.push(...input.fingerprintProblems.map((problem) => `fingerprint: ${problem}`));
+  // Rule 6: reading.
+  if (list.members.length === 0) reasons.push("list_empty");
+  for (const group of input.unknownGroups) reasons.push(`unknown_output_group: ${group}`);
+  // Rule 7: the mode's form of the value, and rule 4: the generated file of this run.
+  const formed = run.mode === "release" ? COMMIT_SHA.test(run.value) : run.value === PLACEHOLDER;
+  if (!formed) reasons.push(`value_form: ${run.mode} ${JSON.stringify(run.value)}`);
+  if (input.generatedText === undefined) reasons.push("generated_file_missing");
+  else if (sha256(input.generatedText) !== run.generatedSha256)
+    reasons.push("generated_file_not_from_this_run");
+  const byId = new Map(input.outputs.map((output) => [output.id, output]));
+  const values = new Set<string>();
+  let occurrences = 0;
+  const mapping: MappingRow[] = [];
+  for (const member of list.members) {
+    const output = byId.get(member.output);
+    // Rule 1: presence.
+    if (!output) {
+      reasons.push(`member_output_missing: ${member.entry} (${member.output})`);
+      continue;
+    }
+    if (output.runtime !== "nodejs")
+      reasons.push(`member_runtime: ${member.output} ${output.runtime}`);
+    mapping.push({
+      member: member.entry,
+      output: output.id,
+      entrypoint: rel(output.entry),
+      files: output.files.map(rel).sort(),
+    });
+    // Rule 2: at least one marker in the entrypoint or the files it loads.
+    let found = 0;
+    for (const file of output.files) {
+      if (files.text(file) === undefined) {
+        reasons.push(`file_unreadable: ${rel(file)} (${member.output})`);
+        continue;
+      }
+      for (const value of markerValues(file, files)) {
+        found++;
+        values.add(value);
+      }
+    }
+    occurrences += found;
+    if (found === 0) reasons.push(`marker_missing: ${member.output}`);
+  }
+  // Rule 3: one value; rule 4: the value of this run's generated file.
+  if (values.size > 1) reasons.push(`marker_values_differ: ${[...values].sort().join(", ")}`);
+  for (const value of values)
+    if (value !== run.value) reasons.push(`marker_value_not_generated: ${value}`);
+  // Rule 5: claim calls in outputs outside the list.
+  const runners = list.members.filter((member) => member.kind === "runner");
+  const listed = new Set(runners.map((member) => member.output));
+  const allFiles = [...new Set(input.outputs.flatMap((output) => output.files))];
+  const { calls, definitions } = findClaimCalls(allFiles, files);
+  const callsIn = (output: OutputUnit) => calls.filter((call) => output.files.includes(call.file));
+  for (const output of input.outputs) {
+    if (listed.has(output.id)) continue;
+    const found = callsIn(output);
+    if (found.length === 0) continue;
+    const where = found.map((call) => `${rel(call.file)}:${call.line} ${call.destination}`);
+    reasons.push(`unlisted_runner: ${output.id} (${where.join(", ")})`);
+  }
+  // The reverse rule must see the calls it is meant to see: the cron output calls runDueJobs.
+  if (listed.has(CRON_OUTPUT)) {
+    const cron = byId.get(CRON_OUTPUT);
+    const cronCalls = cron ? callsIn(cron).filter((call) => call.destination === "runDueJobs") : [];
+    if (definitions === 0)
+      reasons.push("call_detection: no claim destination definition found in the output");
+    else if (cronCalls.length === 0)
+      reasons.push(
+        "call_detection: no runDueJobs call found in the cron output; calls cannot be told from the definition",
+      );
+  }
+  const mappingSha256 = sha256(canonicalJson({ list: list.sha256, mapping }));
+  return {
+    ok: reasons.length === 0,
+    reasons: [...new Set(reasons)],
+    outputsChecked: mapping.length,
+    markerOccurrences: occurrences,
+    mappingSha256,
+    calls,
+  };
+}
+
+/** The real path of a file, so a symlinked chunk is read at its target. */
+export function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}

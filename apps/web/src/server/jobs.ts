@@ -33,6 +33,7 @@ import { getAiProvider } from "./ai";
 import type { Handler } from "./api";
 import { automaticLearningJob, automaticLearningPeriodicJobs } from "./automatic-learning";
 import { finalizeAutomaticRun } from "./automatic-learning-publication";
+import { BUILD_ID_MARKER, buildIdValue } from "./build-id.generated";
 import { captureTranscriptionDefinition, stagedAudioJobDefinition } from "./capture-staging-jobs";
 import { getDatabase } from "./db";
 import { exportJobDefinitions, exportPeriodicJobs } from "./export-jobs";
@@ -98,17 +99,18 @@ export function processingWakeBudgetSeconds(longestProviderTimeoutMs?: number): 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
 /**
- * P11-08 (ADR-0004 rule 3): the identifier every claim records as its build. It is the commit
- * the deployment was built from, VERCEL_GIT_COMMIT_SHA, a system variable the deployment platform
- * sets at build and run time; the owner reads the same commit from the production deployment and
- * passes it to plt.activate_job_claim_barrier (docs/runbooks/JOB_LEASE_BARRIER.md). Missing or
- * malformed: no build, so claims record NULL, which the active barrier refuses (fail-closed).
+ * P11-08 (ADR-0004 rule 3): the identifier every claim records as its build. P12-13 (way J): it
+ * is a build-time constant, BUILD_ID_MARKER in build-id.generated.ts, which the first command of
+ * the web build (tools/build-id/generate.ts) writes from the commit the platform builds; the build
+ * checks the same value in the runner outputs, and the public /api/health shows it. Nothing reads
+ * the environment at run time. A build without an identifier (local or CI, the committed file)
+ * carries the placeholder: no build, so claims record NULL, which the active barrier refuses
+ * (fail-closed). The owner compares the value with the deployment's commit before activating
+ * plt.activate_job_claim_barrier (docs/runbooks/JOB_LEASE_BARRIER.md).
  */
-export function runnerBuild(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): string | undefined {
-  const value = env.VERCEL_GIT_COMMIT_SHA;
-  return value !== undefined && COMMIT_SHA.test(value) ? value : undefined;
+export function runnerBuild(marker: string = BUILD_ID_MARKER): string | undefined {
+  const value = buildIdValue(marker);
+  return COMMIT_SHA.test(value) ? value : undefined;
 }
 
 /**

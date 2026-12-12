@@ -15,8 +15,10 @@ test("home page renders in English and left-to-right", async ({ page }) => {
 test("health route answers through the platform wrapper", async ({ request }) => {
   const response = await request.get("/api/health");
   expect(response.status()).toBe(200);
-  expect(await response.json()).toEqual({ status: "ok" });
+  expect(await response.json()).toEqual({ status: "ok", build: "none" });
   expect(response.headers()["x-request-id"]).toMatch(/^[0-9a-f-]{36}$/);
+  // P12-13: the CI build carries no build identifier (placeholder "none"); never cached.
+  expect(response.headers()["cache-control"]).toBe("no-store");
 });
 
 test("pages and API responses carry the baseline security headers (SEC-03)", async ({

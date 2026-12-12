@@ -50,6 +50,11 @@ export interface ApiResult {
   body?: unknown;
   /** A path in the app to send the browser to (303), for form posts and the sign-in flow. */
   redirect?: string;
+  /**
+   * Extra headers of a JSON answer, such as the public health answer's `cache-control: no-store`
+   * (P12-13). The wrapper's own `x-request-id` always replaces a handler's value.
+   */
+  headers?: Record<string, string>;
 }
 
 export type Handler = (args: HandlerArgs) => Promise<ApiResult>;
@@ -133,7 +138,7 @@ export function defineRoute(
         response = redirectTo(result.redirect, request, requestId);
       } else {
         status = result.status;
-        const headers: Record<string, string> = { "x-request-id": requestId };
+        const headers: Record<string, string> = { ...result.headers, "x-request-id": requestId };
         if (result.replayed) headers["idempotent-replayed"] = "true";
         response = Response.json(result.body ?? null, { status, headers });
       }
@@ -195,7 +200,13 @@ async function run(
   handler: Handler,
   args: Omit<HandlerArgs, "db">,
   deps: RouteDeps,
-): Promise<{ status: number; body: unknown; redirect?: string; replayed?: boolean }> {
+): Promise<{
+  status: number;
+  body: unknown;
+  redirect?: string;
+  replayed?: boolean;
+  headers?: Record<string, string>;
+}> {
   if (meta.idempotency === "handler") idempotencyKey(args.request);
   if (meta.idempotency !== "required") {
     const result = await handler({
@@ -204,7 +215,12 @@ async function run(
         return deps.database();
       },
     });
-    return { status: result.status ?? 200, body: result.body, redirect: result.redirect };
+    return {
+      status: result.status ?? 200,
+      body: result.body,
+      redirect: result.redirect,
+      headers: result.headers,
+    };
   }
 
   const userId = args.ctx.userId;
