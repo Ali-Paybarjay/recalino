@@ -1,0 +1,28 @@
+{
+  "schema_version": "1",
+  "task_id": "P12-19",
+  "kind": "pass_to_pass",
+  "authored_by": {
+    "role": "L1"
+  },
+  "base_sha": "ac2370fe0e1ab38a2c9c1687c55bcb32e52e617d",
+  "commit_sha": "ac2370fe0e1ab38a2c9c1687c55bcb32e52e617d",
+  "command": {
+    "argv": ["pnpm", "test:unit"],
+    "timeout_seconds": 1200
+  },
+  "files": [
+    {
+      "path": "tools/voice/fetch-models.test.ts",
+      "sha256": "abedbefe9e02fb73a777cad6ce482c755eece57b768dc5c4d35e46bc94046b19"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TP-1",
+      "file": "tools/voice/fetch-models.test.ts",
+      "name": "The unit suite is green on head, including the twelve OPS-06 model download tests of the locked file; no test is added, removed or changed",
+      "maps_to_criteria": ["AC-1", "AC-2", "AC-3", "AC-4", "AC-5", "AC-6", "AC-7"]
+    }
+  ]
+}
