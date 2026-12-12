@@ -20,7 +20,7 @@ import {
   sha256,
   TOOL_VERSION,
 } from "./common.ts";
-import { analyzeRunnerContexts, type RunnerList } from "./runner-contexts.ts";
+import { analyzeRunnerContexts, diskTree, type RunnerList } from "./runner-contexts.ts";
 import { parseArgs, resolveState, type Signals, signalsFromArgs } from "./state.ts";
 
 /** The generated module for a value: a full commit SHA, or the placeholder. */
@@ -116,9 +116,22 @@ export function generate(options: GenerateOptions): GenerateResult {
   if (row.failAt === "generate" || row.mode === null) return fail(row.reason ?? "state_table");
   const value = row.mode === "release" ? (options.signals.commit ?? "").trim() : PLACEHOLDER;
   const text = buildIdModule(value);
+  // The generated file is written before the list is analysed: the list's source identity hashes
+  // the text of every module of the release domain, this file included, and stage A and stage C
+  // recompute the list from disk after it is written. Analysing first would hash the file of an
+  // earlier build and fail rule 8 (list_differs_from_generator) whenever the value changes.
+  try {
+    write(join(root, GENERATED), text);
+  } catch (error) {
+    return fail(`write_failed: ${error instanceof Error ? error.message : String(error)}`, {
+      mode: row.mode,
+      value,
+    });
+  }
   let list: RunnerList;
   try {
-    list = (options.analyze ?? (() => analyzeRunnerContexts().list))();
+    const analyze = options.analyze ?? (() => analyzeRunnerContexts({ tree: diskTree(root) }).list);
+    list = analyze();
   } catch (error) {
     return fail(`runner_contexts: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -136,7 +149,6 @@ export function generate(options: GenerateOptions): GenerateResult {
     closed: false,
   };
   try {
-    write(join(root, GENERATED), text);
     write(join(stateDir, RUN_FILE), `${JSON.stringify(run, null, 2)}\n`);
   } catch (error) {
     return fail(`write_failed: ${error instanceof Error ? error.message : String(error)}`, {
