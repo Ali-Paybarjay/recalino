@@ -40,6 +40,13 @@ export const DESTINATIONS_CHUNK = [
 /** Module 210 in chunk 310: a barrel that re-exports runDueJobs under another key. */
 export const BARREL_CHUNK = `"use strict";exports.id=310,exports.ids=[310],exports.modules={210:(e,t,r)=>{r.d(t,{Zz:()=>n.Ab});var n=r(200)}};`;
 
+/** Chunk 310 with a second module, 220, that holds the marker and exports it (key M). */
+export const markerChunk = (value: string) =>
+  BARREL_CHUNK.replace(
+    "var n=r(200)}};",
+    `var n=r(200)},220:(e,t,r)=>{r.d(t,{M:()=>n});let n=${marker(value)}}};`,
+  );
+
 function route(id: number, body: string): string {
   return [
     `"use strict";(()=>{var e={};e.id=${id},e.ids=[${id}],`,
@@ -62,6 +69,49 @@ export const routes = {
       ].join(""),
     ),
   cronWithoutMarker: () => route(1, `var n=r(200);let o=async()=>${CALL}}),new Response)`),
+  /** S2 shape A: the marker stays in s, but nothing calls s any more (the build option is gone). */
+  cronDeadMarker: (value: string) =>
+    route(
+      1,
+      [
+        `var n=r(200);function s(){let e=${PARSE}(${marker(value)})?.[1]??"";`,
+        `return/^[0-9a-f]{40}$/.test(e)?e:void 0}`,
+        `let o=async()=>${CALL}}),new Response)`,
+      ].join(""),
+    ),
+  /** s is called, but through a parameter of the same name: the marker's s is not. */
+  cronShadowedMarker: (value: string) =>
+    route(
+      1,
+      [
+        `var n=r(200);function s(){let e=${PARSE}(${marker(value)})?.[1]??"";`,
+        `return/^[0-9a-f]{40}$/.test(e)?e:void 0}`,
+        `let o=async s=>${CALL},build:s()}),new Response)`,
+      ].join(""),
+    ),
+  /** The marker in a variable nothing reads. */
+  cronUnreadMarker: (value: string) =>
+    route(1, `var n=r(200);let m=${marker(value)};let o=async()=>${CALL}}),new Response)`),
+  /** The marker in a module-level constant that s reads, as module concatenation writes it. */
+  cronConcatenated: (value: string) =>
+    route(
+      1,
+      [
+        `var n=r(200);let m=${marker(value)};function s(t=m){let e=${PARSE}(t)?.[1]??"";`,
+        `return/^[0-9a-f]{40}$/.test(e)?e:void 0}`,
+        `let o=async()=>${CALL},build:s()}),new Response)`,
+      ].join(""),
+    ),
+  /** The marker in its own module (220 in chunk 310), loaded with require and read by s. */
+  cronThroughModule: () =>
+    route(
+      1,
+      [
+        `var n=r(200),g=r(220);function s(t=g.M){let e=${PARSE}(t)?.[1]??"";`,
+        `return/^[0-9a-f]{40}$/.test(e)?e:void 0}`,
+        `let o=async()=>${CALL},build:s()}),new Response)`,
+      ].join(""),
+    ),
   health: (value: string) =>
     route(2, `let o=async()=>Response.json({status:"ok",build:${PARSE}(${marker(value)})?.[1]})`),
   /** Loads the destinations' chunk, calls nothing: a definition is not a discovery. */
@@ -108,12 +158,20 @@ function write(path: string, text: string): void {
 export function writeOutput(
   root: string,
   pages: Record<string, string>,
-  options: { edge?: string[] | undefined; trace?: boolean | undefined } = {},
+  options: {
+    edge?: string[] | undefined;
+    trace?: boolean | undefined;
+    /** Chunk 310's text, when not the barrel alone. */
+    chunk310?: string | undefined;
+  } = {},
 ): OutputFixture {
   const projectDir = join(root, "apps/web");
   const distDir = join(projectDir, ".next");
   const server = join(distDir, "server");
-  const chunks = { "chunks/300.js": DESTINATIONS_CHUNK, "chunks/310.js": BARREL_CHUNK };
+  const chunks = {
+    "chunks/300.js": DESTINATIONS_CHUNK,
+    "chunks/310.js": options.chunk310 ?? BARREL_CHUNK,
+  };
   for (const [name, text] of Object.entries(chunks)) write(join(server, name), text);
   write(join(server, "webpack-runtime.js"), `"use strict";(()=>{})();`);
   const map = { sources: [`recalino-build-id:v1:${"f".repeat(40)}`] };

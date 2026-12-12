@@ -16,6 +16,7 @@ import {
   fixtureList,
   HEALTH,
   makeRoot,
+  markerChunk,
   OTHER_SHA,
   routes,
   SHA,
@@ -64,13 +65,18 @@ function check(
     edge?: string[];
     trace?: boolean;
     runValue?: string;
+    chunk310?: string;
   } = {},
 ) {
   const root = makeRoot();
   roots.push(root);
   const value = options.value ?? SHA;
   const list = options.list ?? fixtureList();
-  const output = writeOutput(root, pages, { edge: options.edge, trace: options.trace });
+  const output = writeOutput(root, pages, {
+    edge: options.edge,
+    trace: options.trace,
+    chunk310: options.chunk310,
+  });
   const local = localOutputs(output.distDir);
   const result = checkOutputs({
     list,
@@ -118,6 +124,56 @@ describe("checker rules on the build output (AC-9)", { timeout: 120_000 }, () =>
     const result = check({ ...good(), [CRON]: routes.cronWithoutMarker() });
     expect(result.ok).toBe(false);
     expect(result.reasons).toContain(`marker_missing: ${CRON}`);
+  });
+
+  // S2 (review 051): rule 2 counts a marker only in executable code the entrypoint reaches.
+  const CRON_FILE = "server/app/api/jobs/run/route.js";
+  it("(b) shape A: fails a listed output whose only marker is in a function nothing calls", () => {
+    for (const value of [SHA, PLACEHOLDER]) {
+      const result = check({ ...good(value), [CRON]: routes.cronDeadMarker(value) }, { value });
+      expect(result.ok).toBe(false);
+      expect(result.reasons).toContain(
+        `marker_unreachable: ${CRON} (no marker in code reached from ${CRON_FILE}; not reached: ${CRON_FILE}:1)`,
+      );
+      expect(result.markerOccurrences).toBe(1);
+    }
+  });
+
+  it("(b) shape B: fails a listed output whose only marker is in a module no module loads", () => {
+    for (const value of [SHA, PLACEHOLDER]) {
+      const result = check(
+        { ...good(value), [CRON]: routes.cronWithoutMarker() },
+        { value, chunk310: markerChunk(value) },
+      );
+      expect(result.ok).toBe(false);
+      expect(result.reasons).toContain(
+        `marker_unreachable: ${CRON} (no marker in code reached from ${CRON_FILE}; not reached: server/chunks/310.js:1)`,
+      );
+      // The same module, loaded by the cron module and read by its build value, counts.
+      const loaded = check(
+        { ...good(value), [CRON]: routes.cronThroughModule() },
+        { value, chunk310: markerChunk(value) },
+      );
+      expect(loaded.reasons).toEqual([]);
+      // The health output loads chunk 310 too, without module 220: its own marker counts, not 220's.
+      expect(loaded.markerOccurrences).toBe(2);
+    }
+  });
+
+  it("counts a marker in a module-level constant that a called function reads", () => {
+    for (const value of [SHA, PLACEHOLDER]) {
+      const result = check({ ...good(value), [CRON]: routes.cronConcatenated(value) }, { value });
+      expect(result.reasons).toEqual([]);
+      expect(result.markerOccurrences).toBe(2);
+    }
+  });
+
+  it("does not count a marker held by a shadowed name or by a variable nothing reads", () => {
+    for (const cron of [routes.cronShadowedMarker(SHA), routes.cronUnreadMarker(SHA)]) {
+      const result = check({ ...good(), [CRON]: cron });
+      expect(result.ok).toBe(false);
+      expect(result.reasons.join("\n")).toContain(`marker_unreachable: ${CRON}`);
+    }
   });
 
   it("does not count a marker in a comment, a regular expression or a source map", () => {
@@ -219,20 +275,23 @@ describe("checker rules on the build output (AC-9)", { timeout: 120_000 }, () =>
     expect(passing.reasons.filter((reason) => reason.startsWith("unconnected"))).toEqual([]);
     const disk = diskTree();
     const route = "apps/web/src/app/api/fixture-evaluate/route.ts";
-    const tree: SourceTree = {
-      read: (path) =>
-        path === route
-          ? `import { evaluateAuxiliaryProvider } from "@recalino/core/eval";\nexport const GET = () => evaluateAuxiliaryProvider(undefined as never);\n`
-          : disk.read(path),
-      list: (directory) => [
-        ...disk.list(directory),
-        ...(route.startsWith(`${directory}/`) ? [route] : []),
-      ],
-    };
-    const failing = check(good(), { list: analyzeRunnerContexts({ tree }).list });
-    expect(failing.reasons.join("\n")).toMatch(
-      /unconnected: unconnected claim path packages\/core\/src\/eval\/provider-checks\.ts:\d+/,
-    );
+    // A named import, and (S1, review 051) a namespace object read by a literal key in brackets.
+    for (const text of [
+      `import { evaluateAuxiliaryProvider } from "@recalino/core/eval";\nexport const GET = () => evaluateAuxiliaryProvider(undefined as never);\n`,
+      `import * as ev from "@recalino/core/eval";\nexport const GET = () => ev["evaluateAuxiliaryProvider"](undefined as never);\n`,
+    ]) {
+      const tree: SourceTree = {
+        read: (path) => (path === route ? text : disk.read(path)),
+        list: (directory) => [
+          ...disk.list(directory),
+          ...(route.startsWith(`${directory}/`) ? [route] : []),
+        ],
+      };
+      const failing = check(good(), { list: analyzeRunnerContexts({ tree }).list });
+      expect(failing.reasons.join("\n")).toMatch(
+        /unconnected: unconnected claim path packages\/core\/src\/eval\/provider-checks\.ts:\d+ .*referenced from the release domain at apps\/web\/src\/app\/api\/fixture-evaluate\/route\.ts:2/,
+      );
+    }
   });
 
   it("fails when the cron output shows no call: the checker could not tell calls from definitions", () => {

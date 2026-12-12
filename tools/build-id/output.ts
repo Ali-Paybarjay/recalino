@@ -3,6 +3,7 @@
 // found by a string literal that occurs only inside its definition, and a call is a call
 // expression that resolves, through scope or through the bundler's module exports, to that
 // definition. A definition alone, or a call inside a destination's own body, is not a call.
+// Rule 2 counts a marker only in executable code the output's entrypoint reaches (class Reach).
 import { realpathSync } from "node:fs";
 import { relative, sep } from "node:path";
 import ts from "typescript";
@@ -72,7 +73,6 @@ interface ParsedFile {
 
 class OutputFiles {
   private readonly cache = new Map<string, ParsedFile | null>();
-  // A plain field, not a parameter property: node runs this file with type stripping only.
   // A plain field, not a parameter property: node runs this file with type stripping only.
   private readonly reader: Reader;
 
@@ -491,19 +491,294 @@ export function findClaimCalls(
   return { calls: [...unique.values()], definitions: definitions.length };
 }
 
+interface MarkerLiteral {
+  node: ts.StringLiteralLike;
+  value: string;
+  line: number;
+}
+
+/** Marker string literals of a file (comments, regular expressions and maps are not literals). */
+function markerLiterals(path: string, output: OutputFiles): MarkerLiteral[] {
+  const text = output.text(path);
+  if (text === undefined || !text.includes(MARKER_PREFIX)) return [];
+  const source = output.parsed(path) as ts.SourceFile;
+  const found: MarkerLiteral[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isStringLiteralLike(node) && node.text.startsWith(MARKER_PREFIX))
+      found.push({
+        node,
+        value: node.text.slice(MARKER_PREFIX.length),
+        line: lineOf(source, node),
+      });
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
 /** Marker string literals in executable code (comments, regular expressions and maps not counted). */
 export function markerValues(path: string, reader: Reader | OutputFiles): string[] {
   const output = reader instanceof OutputFiles ? reader : new OutputFiles(reader);
-  const text = output.text(path);
-  if (text === undefined || !text.includes(MARKER_PREFIX)) return [];
-  const values: string[] = [];
+  return markerLiterals(path, output).map((marker) => marker.value);
+}
+
+// Rule 2's reach. Assumptions about the bundler's server output (webpack, as `next build --webpack`
+// writes it), the same for stage A and stage C because both read the files of the same build:
+// (1) every module is a factory `<literal id>: (module, exports, require) => {...}` (or a method
+// with a literal name) in the entrypoint or in a file it loads; (2) the entrypoint's own bootstrap
+// code, outside the factories, names its first module by a literal: a call argument (`r(123)`) or
+// `<runtime>.s = 123`; (3) a factory loads another module by a literal id in a call through its
+// third parameter: `r(123)`, `r.t(123)`, `r.bind(r, 123)`. A module no factory reached that way
+// does not run, so its markers do not count. Inside a running module a marker counts when every
+// function, class or variable that holds it is referenced, outside itself and not shadowed, from
+// code that counts in turn; an anonymous function (a callback, an export getter) counts with the
+// code around it. A marker outside every factory counts only in the entrypoint file.
+
+/** A module factory, as a property with a function value or as a method with a literal name. */
+function asModuleFactory(node: ts.Node): Factory | undefined {
+  const factory = asFactory(node);
+  if (factory) return factory;
+  if (ts.isMethodDeclaration(node) && isLiteralId(node.name) && node.body)
+    return { id: node.name.text, factory: node };
+  return undefined;
+}
+
+/** The outermost module factory around a node: a bundler's module table is never nested. */
+function outermostFactory(node: ts.Node): Factory | undefined {
+  let found: Factory | undefined;
+  for (let current = node.parent; current; current = current.parent) {
+    const factory = asModuleFactory(current);
+    if (factory) found = factory;
+  }
+  return found;
+}
+
+function rootName(expression: ts.Expression): string | undefined {
+  let current = unwrapCallee(expression);
+  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current))
+    current = unwrapCallee(current.expression);
+  return ts.isIdentifier(current) ? current.text : undefined;
+}
+
+/** Literal ids in call arguments, not inside functions passed as arguments. */
+function argumentIds(call: ts.CallExpression): string[] {
+  const ids: string[] = [];
   const visit = (node: ts.Node) => {
-    if (ts.isStringLiteralLike(node) && node.text.startsWith(MARKER_PREFIX))
-      values.push(node.text.slice(MARKER_PREFIX.length));
-    ts.forEachChild(node, visit);
+    if (isLiteralId(node)) ids.push(node.text);
+    else if (!isFunctionLike(node)) ts.forEachChild(node, visit);
   };
-  visit(output.parsed(path) as ts.SourceFile);
-  return values;
+  for (const argument of call.arguments) visit(argument);
+  return ids;
+}
+
+function isReferenceName(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (ts.isPropertyAccessExpression(parent)) return parent.expression === node;
+  if (
+    (ts.isPropertyAssignment(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isGetAccessor(parent) ||
+      ts.isSetAccessor(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isFunctionExpression(parent) ||
+      ts.isClassDeclaration(parent) ||
+      ts.isClassExpression(parent) ||
+      ts.isParameter(parent) ||
+      ts.isBindingElement(parent)) &&
+    parent.name === node
+  )
+    return false;
+  if (ts.isBindingElement(parent) && parent.propertyName === node) return false;
+  if (
+    ts.isLabeledStatement(parent) ||
+    ts.isBreakStatement(parent) ||
+    ts.isContinueStatement(parent)
+  )
+    return false;
+  return true;
+}
+
+interface Holder {
+  name: string;
+  /** The declaration (or assignment), whose own text does not count as a reference. */
+  declaration: ts.Node;
+  scopeFrom: ts.Node;
+}
+
+/** The name a node is held by when it is a named function or class, or a variable's literal. */
+function holderOf(node: ts.Node): Holder | undefined {
+  if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name)
+    return { name: node.name.text, declaration: node, scopeFrom: node.parent };
+  const value =
+    ts.isStringLiteralLike(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isClassExpression(node);
+  if (!value) return undefined;
+  let outer: ts.Node = node;
+  while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+  const parent = outer.parent;
+  if (
+    ts.isVariableDeclaration(parent) &&
+    parent.initializer === outer &&
+    ts.isIdentifier(parent.name)
+  )
+    return { name: parent.name.text, declaration: parent, scopeFrom: parent.parent };
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    parent.right === outer &&
+    ts.isIdentifier(parent.left)
+  )
+    return { name: parent.left.text, declaration: parent, scopeFrom: parent };
+  return undefined;
+}
+
+class Reach {
+  private readonly output: OutputFiles;
+  private readonly factoriesOf = new Map<string, Factory[]>();
+  private readonly edges = new Map<ts.Node, string[]>();
+  private readonly live = new Map<ts.Node, boolean>();
+  private readonly busy = new Set<ts.Node>();
+  private cut = false;
+
+  constructor(output: OutputFiles) {
+    this.output = output;
+  }
+
+  private fileFactories(file: string): Factory[] {
+    let found = this.factoriesOf.get(file);
+    if (!found) {
+      found = [];
+      const source = this.output.text(file) === undefined ? undefined : this.output.parsed(file);
+      const visit = (node: ts.Node) => {
+        const factory = asModuleFactory(node);
+        if (factory) (found as Factory[]).push(factory);
+        else ts.forEachChild(node, visit);
+      };
+      if (source) visit(source);
+      this.factoriesOf.set(file, found);
+    }
+    return found;
+  }
+
+  private loads(factory: Factory): string[] {
+    let ids = this.edges.get(factory.factory);
+    if (!ids) {
+      const found: string[] = [];
+      const req = requireParam(factory.factory);
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && req && rootName(node.expression) === req)
+          found.push(...argumentIds(node));
+        ts.forEachChild(node, visit);
+      };
+      if (req && factory.factory.body) visit(factory.factory.body);
+      ids = found;
+      this.edges.set(factory.factory, ids);
+    }
+    return ids;
+  }
+
+  /** The module factories that run when the output's entrypoint is loaded. */
+  running(unit: OutputUnit): Set<ts.Node> {
+    const byId = new Map<string, Factory[]>();
+    for (const file of unit.files)
+      for (const factory of this.fileFactories(file))
+        byId.set(factory.id, [...(byId.get(factory.id) ?? []), factory]);
+    const entry = realPath(unit.entry);
+    const source = this.output.text(entry) === undefined ? undefined : this.output.parsed(entry);
+    const roots: string[] = [];
+    const bootstrap = (node: ts.Node) => {
+      if (asModuleFactory(node)) return;
+      if (ts.isCallExpression(node))
+        for (const argument of node.arguments) if (isLiteralId(argument)) roots.push(argument.text);
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        node.left.name.text === "s" &&
+        isLiteralId(node.right)
+      )
+        roots.push(node.right.text);
+      ts.forEachChild(node, bootstrap);
+    };
+    if (source) bootstrap(source);
+    let queue = roots.flatMap((id) => byId.get(id) ?? []);
+    // An entrypoint that names no module of its files runs its own factories.
+    if (queue.length === 0) queue = this.fileFactories(entry);
+    const running = new Set<ts.Node>();
+    while (queue.length > 0) {
+      const factory = queue.shift() as Factory;
+      if (running.has(factory.factory)) continue;
+      running.add(factory.factory);
+      for (const id of this.loads(factory)) queue.push(...(byId.get(id) ?? []));
+    }
+    return running;
+  }
+
+  /** A marker counts: its module runs, and the code that holds it is reached. */
+  counts(unit: OutputUnit, running: Set<ts.Node>, file: string, node: ts.Node): boolean {
+    const factory = outermostFactory(node);
+    if (factory) return running.has(factory.factory) && this.liveIn(node, factory.factory);
+    return file === realPath(unit.entry) && this.liveIn(node, node.getSourceFile());
+  }
+
+  private liveIn(node: ts.Node, boundary: ts.Node): boolean {
+    for (let current: ts.Node = node; current !== boundary; current = current.parent) {
+      const holder = holderOf(current);
+      if (holder && !this.held(holder, boundary)) return false;
+      if (!current.parent) break;
+    }
+    return true;
+  }
+
+  /** The holder's name is referenced from code that counts. */
+  private held(holder: Holder, boundary: ts.Node): boolean {
+    const { name, declaration } = holder;
+    const known = this.live.get(declaration);
+    if (known !== undefined) return known;
+    if (this.busy.has(declaration)) {
+      // A reference cycle: not reached through this path; the result above it is not cached.
+      this.cut = true;
+      return false;
+    }
+    let scope: ts.Node | undefined;
+    for (let current: ts.Node | undefined = holder.scopeFrom; current; current = current.parent)
+      if (ts.isSourceFile(current) || (isFunctionLike(current) && declares(current, name))) {
+        scope = current;
+        break;
+      }
+    if (!scope) return false;
+    const outerCut = this.cut;
+    this.cut = false;
+    this.busy.add(declaration);
+    let result = false;
+    const visit = (node: ts.Node) => {
+      if (result) return;
+      if (
+        ts.isIdentifier(node) &&
+        node.text === name &&
+        isReferenceName(node) &&
+        !within(declaration, node) &&
+        // Only code of the same running module (or of the entrypoint's bootstrap) counts.
+        (ts.isSourceFile(boundary) ? !outermostFactory(node) : within(boundary, node)) &&
+        !shadowed(node, scope, name, declaration) &&
+        this.liveIn(node, boundary)
+      ) {
+        result = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(scope);
+    this.busy.delete(declaration);
+    if (result || !this.cut) this.live.set(declaration, result);
+    this.cut = outerCut || this.cut;
+    return result;
+  }
 }
 
 export interface CheckInput {
@@ -541,6 +816,7 @@ export function checkOutputs(input: CheckInput): CheckResult {
   const reasons: string[] = [];
   const { list, run } = input;
   const files = new OutputFiles(input.reader);
+  const reach = new Reach(files);
   const rel = (path: string) => relative(input.baseDir, path).split(sep).join("/");
   // Rule 8 first: the list and its wiring table are the ones of this commit, and fully wired.
   if (!listHashHolds(list)) reasons.push("list_hash_mismatch");
@@ -577,20 +853,28 @@ export function checkOutputs(input: CheckInput): CheckResult {
       entrypoint: rel(output.entry),
       files: output.files.map(rel).sort(),
     });
-    // Rule 2: at least one marker in the entrypoint or the files it loads.
+    // Rule 2: at least one marker in executable code the entrypoint reaches, in the entrypoint or
+    // the files it loads. Rules 3 and 4 read every marker of those files, reached or not.
+    const running = reach.running(output);
     let found = 0;
+    const unreached: string[] = [];
     for (const file of output.files) {
       if (files.text(file) === undefined) {
         reasons.push(`file_unreadable: ${rel(file)} (${member.output})`);
         continue;
       }
-      for (const value of markerValues(file, files)) {
-        found++;
-        values.add(value);
+      for (const marker of markerLiterals(file, files)) {
+        values.add(marker.value);
+        if (reach.counts(output, running, file, marker.node)) found++;
+        else unreached.push(`${rel(file)}:${marker.line}`);
       }
     }
     occurrences += found;
-    if (found === 0) reasons.push(`marker_missing: ${member.output}`);
+    if (found === 0 && unreached.length === 0) reasons.push(`marker_missing: ${member.output}`);
+    else if (found === 0)
+      reasons.push(
+        `marker_unreachable: ${member.output} (no marker in code reached from ${rel(output.entry)}; not reached: ${[...new Set(unreached)].join(", ")})`,
+      );
   }
   // Rule 3: one value; rule 4: the value of this run's generated file.
   if (values.size > 1) reasons.push(`marker_values_differ: ${[...values].sort().join(", ")}`);
