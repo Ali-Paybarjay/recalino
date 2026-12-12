@@ -1,0 +1,72 @@
+{
+  "schema_version": "1",
+  "id": "P12-19",
+  "title": "نشانی دریافت مدل embedding صدا: از فایل release تغییرپذیر به نشانی commit ثابت، بی تغییر هش pin",
+  "goal": "فایل مدل embedding در نشانی کنونی manifest (یک فایل release در مخزن بالادست) در 2026-12-07 عوض شد و دیگر با هش pin برابر نیست. از آن روز هر build سکو که کش گرم ندارد در گام دریافت مدل با model_download_integrity_mismatch می‌شکند. این Task فقط نشانی دریافت را به نشانی‌ای با commit ثابت می‌برد که همان بایت‌های pin را می‌دهد. هش pin، رشتهٔ نسخهٔ مدل و همهٔ کد دست‌نخورده می‌ماند؛ درستی فایل همچنان به هش بسته است، نه به نشانی.",
+  "mode": "brownfield",
+  "task_type": "bugfix",
+  "risk_level": "medium",
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "دامنه: تنها تغییر این Task یک مقدار است، فیلد embedding.url در tools/voice/models.manifest.json. مقدار تازه دقیقاً این است: https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/wespeaker_en_voxceleb_resnet34_LM.onnx . هیچ فایل دیگری عوض نمی‌شود."
+    },
+    {
+      "id": "AC-2",
+      "statement": "pin دست‌نخورده: فیلد embedding.sha256 همان e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012 می‌ماند. فیلدهای revision، embedding.path، embedding.license، embedding.attribution و embedding.source و همهٔ بخش‌های runtime و segmentation بایت‌به‌بایت همان می‌مانند. ثابت VOICE_MODEL_REVISION و دو هش apps/web/src/server/voice-engine.ts دست نمی‌خورد؛ آن فایل در owns نیست."
+    },
+    {
+      "id": "AC-3",
+      "statement": "شکل فایل: manifest پس از تغییر JSON معتبر است، با همان ترتیب کلیدها، همان تورفتگی و همان پایان سطر. diff دقیقاً یک سطر برداشته و یک سطر افزوده دارد. سنجش بیرون از Job: sha256 فایل بر base برابر 57befdd40872ff3e6ef27b1c18075718485af32199864d108f5c4fdb961accdb است و پس از تغییر باید برابر 37672ef56d208b6af5b5da827457ded30d8a72af4ee0a27bfc766f2a1b2e3851 باشد؛ این هش از همان بایت‌های base با جایگزینی همان یک مقدار به دست می‌آید."
+    },
+    {
+      "id": "AC-4",
+      "statement": "آزمون‌ها: فرمان pnpm test:unit بر head سبز است، از جمله دوازده آزمون tools/voice/fetch-models.test.ts که قفل TestPlan است. هیچ آزمونی افزوده، برداشته یا عوض نمی‌شود."
+    },
+    {
+      "id": "AC-5",
+      "statement": "بی دریافت در Job: Job مدل را دریافت نمی‌کند، فرمان fetch-models را اجرا نمی‌کند و متغیر RECALINO_PROVISION_VOICE_MODELS را نمی‌گذارد. Job هیچ فراخوانی به سکو یا پایگاه داده نمی‌کند و چیزی را deploy نمی‌کند. شاهد دریافت بیرون از Job است: (۱) سنجش L1 در 2026-12-12: دریافت همان نشانی، اندازهٔ 26530550 بایت و sha256 برابر pin؛ (۲) آزمون Preview دوم کارت P12-13 پس از ادغام این Task."
+    },
+    {
+      "id": "AC-6",
+      "statement": "گزارش تحویل این‌ها را می‌گوید: سطر عوض‌شده پیش و پس از تغییر؛ خروجی git diff --stat؛ و هر انحراف به نام. Implementer هش sha256 حساب نمی‌کند و عددی برای آن نمی‌نویسد، چون فرمان آن در فهرست فرمان‌های او نیست؛ دو هش AC-3 را L1 بیرون از Job با git show از base و از head حساب می‌کند و بازبین AEO جداگانه می‌سنجد. اگر Implementer برای سبز شدن آزمون‌ها تغییر دیگری لازم دید، آن را نمی‌دهد و با وضع blocked برمی‌گردد."
+    },
+    {
+      "id": "AC-7",
+      "statement": "آنچه این Task نمی‌کند، به نام: نشانی بایگانی segmentation (همچنان فایل release است)؛ افزودن قاعده یا آزمون «نشانی باید commit ثابت داشته باشد»؛ جملهٔ سطر 88 tools/voice/README.md دربارهٔ جای فایل؛ تغییر tools/voice/fetch-models.mjs؛ و بردن pin به فایل تازهٔ بالادست. عدد حد خرج در این کارت نیست؛ در دفتر حد خرج AEO ثبت است."
+    }
+  ],
+  "owns_paths": ["tools/voice/models.manifest.json"],
+  "depends_on": [],
+  "context_refs": [
+    "tools/voice/fetch-models.mjs",
+    "tools/voice/prepare-build.mjs",
+    "tools/voice/fetch-models.test.ts",
+    "tools/voice/README.md",
+    "apps/web/src/server/voice-engine.ts"
+  ],
+  "install_assets": [
+    {
+      "path": "apps/web/node_modules/ffmpeg-static/ffmpeg",
+      "min_bytes": 79826272,
+      "executable": true
+    }
+  ],
+  "test_plan_kind": "pass_to_pass",
+  "roles": {
+    "implementer": "implementer.backend",
+    "test_engineer": "test-engineer",
+    "reviewers": ["reviewer.code"]
+  },
+  "limits": {
+    "max_turns": 60,
+    "max_rework_rounds": 3
+  },
+  "assumptions": [
+    "این متن نسخهٔ دوم بازبین AEO است (2026-12-12)، بر پایهٔ پاسخ مالک به E1014: «مدل embedding: گزینهٔ دو» (همان pin، نشانی دیگر)، و نشانی‌ای که خود مالک داد. نسخهٔ دوم دو یافتهٔ وارسی کاغذی L1 را دارد: قالب فایل برای lint، و اینکه Implementer هش حساب نمی‌کند.",
+    "واقعیت‌ها، خواندهٔ بازبین AEO بر main برابر ac2370fe0e1a و «تأییدنشده»: نشانی دریافت مدل embedding فقط در یک جا هست، سطر 15 tools/voice/models.manifest.json. تنها خوانندهٔ آن سطر 127 tools/voice/fetch-models.mjs است. هیچ آزمونی آن نشانی یا خود فایل manifest را نمی‌خواند. fetchPinned بایت دریافتی را با embedding.sha256 می‌سنجد و نابرابر را رد می‌کند (همان فایل، سطر 77 و 78).",
+    "خطر شناخته، به نام: مخزن نشانی تازه زیر حساب یک نفر است. اگر ناشر آن را بردارد، خصوصی کند یا تاریخچه‌اش را بازنویسی کند، دریافت می‌شکند و build متوقف می‌شود. فایل دیگری پذیرفته نمی‌شود، چون هش همان است.",
+    "سطح خطر: قاعدهٔ خطر AEO این مسیر را medium می‌شمارد (مسیر بی قاعده). به سیاست ادغام AEO در این سطح verify و یک بازبینی reviewer.code لازم است.",
+    "CI این مخزن مدل را دریافت نمی‌کند (prepare-build فقط با VERCEL برابر 1 یا با RECALINO_PROVISION_VOICE_MODELS برابر 1 دریافت می‌کند). پس CI سبز شاهد در دسترس بودن نشانی تازه نیست؛ شاهد آن در AC-5 آمده است."
+  ]
+}
