@@ -12,7 +12,7 @@
   },
   "embedding": {
     "path": "wespeaker_en_voxceleb_resnet34_LM.onnx",
-    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    "url": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/wespeaker_en_voxceleb_resnet34_LM.onnx",
     "sha256": "e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012",
     "license": "CC-BY-4.0",
     "attribution": "WeSpeaker team, wespeaker-voxceleb-resnet34-LM; trained on VoxCeleb2. ONNX metadata conversion by k2-fsa/sherpa-onnx; no changes to weights by Recalino.",
