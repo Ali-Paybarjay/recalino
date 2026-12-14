@@ -1,0 +1,40 @@
+{
+  "schema_version": "1",
+  "task_id": "P12-20",
+  "kind": "pass_to_pass",
+  "authored_by": {
+    "role": "L1"
+  },
+  "base_sha": "f75962f8ef82d17cd0cc534cb36c8443fb7fa872",
+  "commit_sha": "f75962f8ef82d17cd0cc534cb36c8443fb7fa872",
+  "command": {
+    "argv": ["pnpm", "test:unit"],
+    "timeout_seconds": 1200
+  },
+  "files": [
+    {
+      "path": "apps/web/src/next-config.test.ts",
+      "sha256": "a95051f9dc4bf8c1277a773edf5f104f430af0d6c7cf62c4579821c878f21cba"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TP-1",
+      "file": "apps/web/src/next-config.test.ts",
+      "name": "The unit suite is green on head, including the locked file above, unchanged, and the new file apps/web/src/next-config-native-paths.test.ts that the Implementer adds. TP-1 covers the unit command only",
+      "maps_to_criteria": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-4",
+        "AC-5",
+        "AC-6",
+        "AC-7",
+        "AC-8",
+        "AC-9",
+        "AC-10",
+        "AC-11"
+      ]
+    }
+  ]
+}
