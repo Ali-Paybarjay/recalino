@@ -59,6 +59,16 @@ interface Binding {
   /** null: a package outside the analysed source. */
   module: string | null;
   name: string;
+  /** The specifier as written. */
+  specifier: string;
+}
+
+/** A form this analysis does not follow: an analysis failure at its file and line. */
+interface Unsupported {
+  line: number;
+  text: string;
+  /** The module it loads, or null when it may stand for any module. */
+  target: string | null;
 }
 
 interface ParsedModule {
@@ -69,13 +79,23 @@ interface ParsedModule {
   localExports: Map<string, string>;
   reexports: Map<string, Binding>;
   starExports: string[];
+  /** An `export *` from a package outside the source: an unknown name may come from there. */
+  externalStar: boolean;
   deps: Set<string>;
   /** Import or require specifiers that are not a string literal: a path this analysis cannot follow. */
   unresolvedDynamic: number[];
   /** Workspace specifiers that name no source file. */
   unresolved: string[];
+  unsupported: Unsupported[];
   topLevel: Map<string, ts.Node>;
 }
+
+/** The synthetic local name of a default export whose value is an expression, not a name. */
+const DEFAULT_VALUE = "default";
+
+/** A specifier that names a file of the source rather than a package outside it. */
+const isWorkspaceSpecifier = (specifier: string) =>
+  specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("@recalino/");
 
 export type WiringResult = "connected" | "set aside" | "unconnected";
 
@@ -204,9 +224,11 @@ class Graph {
       localExports: new Map(),
       reexports: new Map(),
       starExports: [],
+      externalStar: false,
       deps: new Set(),
       unresolvedDynamic: [],
       unresolved: [],
+      unsupported: [],
       topLevel: new Map(),
     };
     const dependency = (specifier: string): string | null => {
@@ -228,37 +250,66 @@ class Graph {
       (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
     for (const statement of source.statements) {
       if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
-        const target = dependency(statement.moduleSpecifier.text);
+        const specifier = statement.moduleSpecifier.text;
+        const target = dependency(specifier);
         const clause = statement.importClause;
         if (!clause || clause.isTypeOnly) continue;
-        if (clause.name) module.imports.set(clause.name.text, { module: target, name: "default" });
+        if (clause.name)
+          module.imports.set(clause.name.text, { module: target, name: "default", specifier });
         const bindings = clause.namedBindings;
         if (bindings && ts.isNamespaceImport(bindings))
-          module.imports.set(bindings.name.text, { module: target, name: "*" });
+          module.imports.set(bindings.name.text, { module: target, name: "*", specifier });
         if (bindings && ts.isNamedImports(bindings))
           for (const element of bindings.elements)
             if (!element.isTypeOnly)
               module.imports.set(element.name.text, {
                 module: target,
                 name: (element.propertyName ?? element.name).text,
+                specifier,
               });
+      } else if (ts.isImportEqualsDeclaration(statement)) {
+        if (statement.isTypeOnly) continue;
+        // `import x = require("...")` and `import x = A.B`: TypeScript-only forms this analysis
+        // does not follow, so each is an explicit failure (type stripping refuses them as well).
+        const reference = statement.moduleReference;
+        const specifier =
+          ts.isExternalModuleReference(reference) && ts.isStringLiteralLike(reference.expression)
+            ? reference.expression.text
+            : undefined;
+        const target = specifier === undefined ? null : dependency(specifier);
+        module.unsupported.push({
+          line: lineOf(source, statement),
+          text: `"${statement.getText(source)}": import = is not followed by this analysis`,
+          target,
+        });
       } else if (ts.isExportDeclaration(statement)) {
         if (statement.isTypeOnly) continue;
-        const target =
+        const specifier =
           statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
-            ? dependency(statement.moduleSpecifier.text)
+            ? statement.moduleSpecifier.text
             : undefined;
+        const target = specifier === undefined ? undefined : dependency(specifier);
         const clause = statement.exportClause;
         if (!clause) {
           if (target) module.starExports.push(target);
+          else if (specifier !== undefined && !isWorkspaceSpecifier(specifier))
+            module.externalStar = true;
         } else if (ts.isNamespaceExport(clause)) {
-          module.reexports.set(clause.name.text, { module: target ?? null, name: "*" });
+          module.reexports.set(clause.name.text, {
+            module: target ?? null,
+            name: "*",
+            specifier: specifier ?? "",
+          });
         } else {
           for (const element of clause.elements) {
             if (element.isTypeOnly) continue;
             const local = (element.propertyName ?? element.name).text;
             if (target !== undefined)
-              module.reexports.set(element.name.text, { module: target, name: local });
+              module.reexports.set(element.name.text, {
+                module: target,
+                name: local,
+                specifier: specifier ?? "",
+              });
             else module.localExports.set(element.name.text, local);
           }
         }
@@ -270,6 +321,9 @@ class Graph {
               isDefault(statement) ? "default" : statement.name.text,
               statement.name.text,
             );
+        } else if (exported(statement) && isDefault(statement)) {
+          // `export default function () {}`: a value of its own, with no name to follow.
+          module.localExports.set("default", DEFAULT_VALUE);
         }
       } else if (ts.isVariableStatement(statement)) {
         for (const declaration of statement.declarationList.declarations)
@@ -280,8 +334,21 @@ class Graph {
       } else if (ts.isEnumDeclaration(statement)) {
         module.topLevel.set(statement.name.text, statement);
         if (exported(statement)) module.localExports.set(statement.name.text, statement.name.text);
-      } else if (ts.isExportAssignment(statement) && ts.isIdentifier(statement.expression)) {
-        module.localExports.set("default", statement.expression.text);
+      } else if (ts.isExportAssignment(statement)) {
+        if (statement.isExportEquals) {
+          // `export = value`: a TypeScript-only form this analysis does not follow.
+          module.unsupported.push({
+            line: lineOf(source, statement),
+            text: "export = is not followed by this analysis",
+            target: null,
+          });
+          continue;
+        }
+        // `export default <name>`, also under the wrappers that keep its value: parentheses, `!`,
+        // `as`, `satisfies` and a type assertion. Any other expression is a value of its own; a
+        // module namespace object inside it is an analysis failure at its use (references()).
+        const value = unwrap(statement.expression);
+        module.localExports.set("default", ts.isIdentifier(value) ? value.text : DEFAULT_VALUE);
       }
     }
     const visit = (node: ts.Node) => {
@@ -301,7 +368,26 @@ class Graph {
   }
 
   /** The declaration a module's export name ends at, through re-exports and star exports. */
-  resolveExport(path: string, name: string, seen = new Set<string>()): Origin | null {
+  resolveExport(path: string, name: string): Origin | null {
+    const found = this.exportStatus(path, name, new Set());
+    return found === "external" ? null : found;
+  }
+
+  resolveBinding(binding: Binding): Origin | null {
+    const found = this.bindingStatus(binding);
+    return found === "external" ? null : found;
+  }
+
+  /**
+   * Where a binding ends: a declaration of the source, "external" for a package outside it, or
+   * null when it names nothing this analysis finds.
+   */
+  bindingStatus(binding: Binding, seen = new Set<string>()): Origin | "external" | null {
+    if (binding.module === null) return "external";
+    return this.exportStatus(binding.module, binding.name, seen);
+  }
+
+  private exportStatus(path: string, name: string, seen: Set<string>): Origin | "external" | null {
     const key = `${path}#${name}`;
     if (seen.has(key)) return null;
     seen.add(key);
@@ -311,21 +397,18 @@ class Graph {
     const local = module.localExports.get(name);
     if (local !== undefined) {
       const imported = module.imports.get(local);
-      return imported ? this.resolveBinding(imported, seen) : { module: path, name: local };
+      return imported ? this.bindingStatus(imported, seen) : { module: path, name: local };
     }
     const forwarded = module.reexports.get(name);
-    if (forwarded) return this.resolveBinding(forwarded, seen);
+    if (forwarded) return this.bindingStatus(forwarded, seen);
     if (name === "default") return null;
+    let external = module.externalStar;
     for (const star of module.starExports) {
-      const found = this.resolveExport(star, name, seen);
-      if (found) return found;
+      const found = this.exportStatus(star, name, seen);
+      if (found === "external") external = true;
+      else if (found) return found;
     }
-    return null;
-  }
-
-  resolveBinding(binding: Binding, seen = new Set<string>()): Origin | null {
-    if (binding.module === null) return null;
-    return this.resolveExport(binding.module, binding.name, seen);
+    return external ? "external" : null;
   }
 
   /** What a free identifier of a module refers to: an import, or its own top-level name. */
@@ -464,8 +547,8 @@ function outermost(node: ts.Node): ts.Node {
 export interface OpaqueUse {
   /** "path:line" of the use. */
   at: string;
-  /** The module whose namespace object it is. */
-  target: string;
+  /** The module whose namespace object it is; null when it may be any module. */
+  target: string | null;
   text: string;
 }
 
@@ -492,7 +575,7 @@ function literalKey(name: ts.PropertyName | ts.Expression): string | undefined {
 function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []): Reference[] {
   const found: Reference[] = [];
   const at = (node: ts.Node) => `${module.path}:${lineOf(module.source, node)}`;
-  const unresolved = (node: ts.Node, target: string, text: string) =>
+  const unresolved = (node: ts.Node, target: string | null, text: string) =>
     opaque.push({ at: at(node), target, text });
   const asCallee = (node: ts.Node): ts.CallExpression | undefined => {
     let parent = node.parent;
@@ -592,8 +675,18 @@ function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []
       destructure(parent.name, target);
       return;
     }
-    // `export default ns`: an importer resolves it through the module's exports.
-    if (ts.isExportAssignment(parent)) return;
+    if (ts.isExportAssignment(parent)) {
+      // `export default ns` (under parentheses, `!`, `as`, `satisfies` or a type assertion) is
+      // recorded as the module's default export, and an importer resolves it through the exports.
+      // Any other default expression, and `export =`, is not recorded: an analysis failure here.
+      if (!parent.isExportEquals && ts.isIdentifier(unwrap(parent.expression))) return;
+      unresolved(
+        value,
+        target,
+        `the module namespace object of ${target} is exported by ${parent.isExportEquals ? "export =" : "export default inside an expression"}, which this analysis does not follow`,
+      );
+      return;
+    }
     unresolved(
       value,
       target,
@@ -647,6 +740,109 @@ function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []
     );
   };
 
+  /** `createRequire` from node:module, by a named import or read from the module's namespace. */
+  const isCreateRequire = (callee: ts.Expression): boolean => {
+    const fromModule = (binding: Binding | undefined, names: string[]) =>
+      binding !== undefined &&
+      binding.module === null &&
+      (binding.specifier === "node:module" || binding.specifier === "module") &&
+      names.includes(binding.name);
+    const expression = unwrap(callee);
+    if (ts.isIdentifier(expression))
+      return fromModule(module.imports.get(expression.text), ["createRequire"]);
+    if (ts.isPropertyAccessExpression(expression) && expression.name.text === "createRequire") {
+      const object = unwrap(expression.expression);
+      return (
+        ts.isIdentifier(object) && fromModule(module.imports.get(object.text), ["*", "default"])
+      );
+    }
+    return false;
+  };
+
+  /** A call of a require function made by createRequire: a package outside the source passes. */
+  const requireCall = (call: ts.CallExpression) => {
+    const [argument] = call.arguments;
+    if (
+      call.arguments.length === 1 &&
+      argument &&
+      ts.isStringLiteralLike(argument) &&
+      !isWorkspaceSpecifier(argument.text)
+    )
+      return;
+    const literal = argument && ts.isStringLiteralLike(argument) ? argument.text : undefined;
+    unresolved(
+      call,
+      literal === undefined ? null : graph.resolve(module.path, literal),
+      `a require function made by createRequire loads ${literal === undefined ? "a path that is not a literal" : `"${literal}"`}, which this analysis does not follow`,
+    );
+  };
+
+  /**
+   * A use of a require function made by createRequire. Resolved: a call that loads a package
+   * outside the source, a read of `.resolve`, and the function as the receiver of its own
+   * `.resolve.bind/call/apply`. Anything else is an analysis failure at its file and line.
+   */
+  const requireUse = (node: ts.Node, name: string | undefined) => {
+    const value = outermost(node);
+    const parent = value.parent;
+    if (
+      ts.isCallExpression(parent) &&
+      unwrap(parent.expression) === unwrap(value as ts.Expression)
+    ) {
+      requireCall(parent);
+      return;
+    }
+    if (
+      ts.isPropertyAccessExpression(parent) &&
+      parent.expression === value &&
+      parent.name.text === "resolve"
+    )
+      return;
+    if (name !== undefined && ts.isCallExpression(parent) && parent.arguments[0] === value) {
+      const callee = unwrap(parent.expression);
+      const receiver =
+        ts.isPropertyAccessExpression(callee) &&
+        ["bind", "call", "apply"].includes(callee.name.text)
+          ? unwrap(callee.expression)
+          : undefined;
+      const object =
+        receiver && ts.isPropertyAccessExpression(receiver) && receiver.name.text === "resolve"
+          ? unwrap(receiver.expression)
+          : undefined;
+      if (object && ts.isIdentifier(object) && object.text === name) return;
+    }
+    unresolved(
+      value,
+      null,
+      "a require function made by createRequire is used in a way this analysis cannot resolve",
+    );
+  };
+
+  /** The value of a createRequire call: called at once, or bound to a name, also as a branch of a conditional. */
+  const requireFunction = (call: ts.CallExpression) => {
+    let value = outermost(call);
+    while (ts.isConditionalExpression(value.parent) && value.parent.condition !== value)
+      value = outermost(value.parent);
+    const parent = value.parent;
+    if (
+      ts.isVariableDeclaration(parent) &&
+      parent.initializer === value &&
+      ts.isIdentifier(parent.name)
+    ) {
+      // Every use of that name in the module, conservatively, whatever scope it is in.
+      const name = parent.name.text;
+      const uses = (node: ts.Node) => {
+        if (isTypeOnly(node)) return;
+        if (ts.isIdentifier(node) && node.text === name && !isNotAReference(node))
+          requireUse(node, name);
+        ts.forEachChild(node, uses);
+      };
+      uses(module.source);
+      return;
+    }
+    requireUse(value, undefined);
+  };
+
   const visit = (node: ts.Node) => {
     if (isTypeOnly(node)) return;
     if (ts.isCallExpression(node)) {
@@ -661,11 +857,23 @@ function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []
         if (target && dynamicImport) namespacePromise(node, target);
         else if (target) namespaceValue(node, target);
       }
+      if (isCreateRequire(node.expression)) requireFunction(node);
     }
     if (ts.isIdentifier(node) && !isNotAReference(node)) {
       const origin = graph.resolveIdentifier(module, node.text);
       if (origin && origin.name === "*") namespaceValue(node, origin.module);
       else if (origin) push(node, origin);
+      else {
+        // An imported name that ends neither at a declaration of the source nor at a package
+        // outside it: the analysis cannot say what it is, so it fails here.
+        const binding = module.imports.get(node.text);
+        if (binding?.module && graph.bindingStatus(binding) === null)
+          unresolved(
+            node,
+            binding.module,
+            `"${node.text}" is imported from ${binding.module} as "${binding.name}", which names no export this analysis finds`,
+          );
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -822,13 +1030,25 @@ export function analyzeRunnerContexts(options: AnalyzeOptions = {}): Analysis {
     for (const path of closure) domain.add(path);
   }
   const domainModules = [...domain].sort().map((path) => graph.get(path) as ParsedModule);
+  // Every form the analysis cannot follow is a failure at its file and line, and is taken to reach
+  // the modules its target loads, or every module when the target is not known.
+  const opaque: OpaqueUse[] = [];
   for (const module of domainModules) {
     for (const line of module.unresolvedDynamic)
-      failures.push(`${module.path}:${line}: an import or require without a literal path`);
+      opaque.push({
+        at: `${module.path}:${line}`,
+        target: null,
+        text: "an import or require without a literal path",
+      });
     for (const specifier of module.unresolved)
-      failures.push(`${module.path}: cannot resolve the import "${specifier}"`);
+      opaque.push({
+        at: module.path,
+        target: null,
+        text: `cannot resolve the import "${specifier}"`,
+      });
+    for (const form of module.unsupported)
+      opaque.push({ at: `${module.path}:${form.line}`, target: form.target, text: form.text });
   }
-  const opaque: OpaqueUse[] = [];
   const allReferences = domainModules.flatMap((module) => references(graph, module, opaque));
   for (const use of opaque) failures.push(`${use.at}: ${use.text}`);
   // A namespace object used in a way the analysis cannot resolve may reach any export of the
@@ -837,6 +1057,7 @@ export function analyzeRunnerContexts(options: AnalyzeOptions = {}): Analysis {
   const reachedOpaquely = (path: string) =>
     opaque
       .filter((use) => {
+        if (use.target === null) return true;
         let reach = opaqueReach.get(use.target);
         if (!reach) {
           reach = graph.closure(use.target);
@@ -883,10 +1104,12 @@ export function analyzeRunnerContexts(options: AnalyzeOptions = {}): Analysis {
           `in the release domain: searched every value reference (a call or any other use) in ` +
           `${domainModules.length} modules reachable from ${entries.length} route and page files, ` +
           `resolved through named and default imports, named re-exports, export * and export * as, ` +
+          `export default of a name (also under parentheses, !, as, satisfies or a type assertion), ` +
           `and module namespace objects (import * as, and import() or require() of a literal path) ` +
           `read by a dot, by a literal key in brackets or by destructuring with literal keys; any ` +
-          `other use of a namespace object is an analysis failure, and none reaches this module; ` +
-          `found 0. build: ${source.build}`;
+          `other use of a namespace object, an imported name that names no export, a require made ` +
+          `by createRequire that loads a source path, import = and export = are analysis failures, ` +
+          `and none reaches this module; found 0. build: ${source.build}`;
       } else {
         result = "unconnected";
         const parts: string[] = [];
@@ -900,7 +1123,7 @@ export function analyzeRunnerContexts(options: AnalyzeOptions = {}): Analysis {
           );
         if (hidden.length > 0)
           parts.push(
-            `${enclosing.name} may be reached through a module namespace object the analysis cannot resolve at ` +
+            `${enclosing.name} may be reached through a module namespace object or another use the analysis cannot resolve at ` +
               [...new Set(hidden)].sort().join(", "),
           );
         reason = `build: ${source.build}; ${parts.join("; ")}`;

@@ -15,8 +15,10 @@ import {
   CRON,
   fixtureList,
   HEALTH,
+  loadShapes,
   makeRoot,
   markerChunk,
+  markerChunkAt,
   OTHER_SHA,
   routes,
   SHA,
@@ -158,6 +160,74 @@ describe("checker rules on the build output (AC-9)", { timeout: 120_000 }, () =>
       // The health output loads chunk 310 too, without module 220: its own marker counts, not 220's.
       expect(loaded.markerOccurrences).toBe(2);
     }
+  });
+
+  // S2 (review 052): only the bootstrap's `<runtime>.s = <literal>` is a root, only a load on the
+  // factory's own require (r(id), r.t(id, mode), r.bind(r, id), r.t.bind(r, id, mode)) is an edge,
+  // and a load counts only in code the module reaches.
+  const negatives: Array<[string, () => string, (value: string) => string]> = [
+    [
+      "V1 a number in another bootstrap call is not a root",
+      routes.cronWithoutMarker,
+      (value) => markerChunkAt(value, "0"),
+    ],
+    ["V2 a load inside a function nobody references", loadShapes.V2, markerChunk],
+    ["V3 a chunk id in r.e() is not a module id", loadShapes.V3, markerChunk],
+    [
+      "X1 the mode number of r.t() is not a module id",
+      loadShapes.X1,
+      (value) => markerChunkAt(value, "19"),
+    ],
+    ["X2 a nested parameter with the require name", loadShapes.X2, markerChunk],
+    ["X3 a nested module table that nothing uses", loadShapes.X3, markerChunk],
+    ["X4 a load inside a factory nothing loads", loadShapes.X4, markerChunk],
+    ["X5 a load in a function only an unreferenced function calls", loadShapes.X5, markerChunk],
+    ["X6 the id in another bootstrap call", loadShapes.X6, markerChunk],
+    ["X7 a lazy load in a variable nobody reads", loadShapes.X7, markerChunk],
+    ["X8 a string equal to the id in a helper call", loadShapes.X8, markerChunk],
+  ];
+  for (const [name, cron, chunk] of negatives)
+    it(`(b) S2 ${name}: the marker module does not run, so its marker does not count`, () => {
+      for (const value of [SHA, PLACEHOLDER]) {
+        const result = check({ ...good(value), [CRON]: cron() }, { value, chunk310: chunk(value) });
+        expect(result.ok).toBe(false);
+        expect(result.reasons).toContain(
+          `marker_unreachable: ${CRON} (no marker in code reached from ${CRON_FILE}; not reached: server/chunks/310.js:1)`,
+        );
+        expect(result.reasons.filter((reason) => !reason.startsWith("marker_unreachable"))).toEqual(
+          [],
+        );
+      }
+    });
+
+  it("(b) S2 C1: fails a marker module in the entry file that the known root does not load", () => {
+    const result = check({ ...good(), [CRON]: loadShapes.C1(SHA) });
+    expect(result.reasons).toContain(
+      `marker_unreachable: ${CRON} (no marker in code reached from ${CRON_FILE}; not reached: ${CRON_FILE}:1)`,
+    );
+  });
+
+  it("(b) S2 V4 and V4b: fails an entry whose root is not a literal, or names no factory", () => {
+    for (const [cron, detail] of [
+      [loadShapes.V4(SHA), "no `<runtime>.s = <literal>` start outside the module factories"],
+      [loadShapes.V4b(SHA), "start 11 names no module factory of its files"],
+    ] as const) {
+      const result = check({ ...good(), [CRON]: cron });
+      expect(result.ok).toBe(false);
+      expect(result.reasons).toContain(`entry_root_unknown: ${CRON} (${detail})`);
+    }
+  });
+
+  it("(b) S2 passes the loads that run: X9, L1 and r.bind(r, id) in an async function", () => {
+    for (const cron of [loadShapes.X9(), loadShapes.L1(), loadShapes.bound()])
+      for (const value of [SHA, PLACEHOLDER]) {
+        const result = check(
+          { ...good(value), [CRON]: cron },
+          { value, chunk310: markerChunk(value) },
+        );
+        expect(result.reasons).toEqual([]);
+        expect(result.markerOccurrences).toBe(2);
+      }
   });
 
   it("counts a marker in a module-level constant that a called function reads", () => {

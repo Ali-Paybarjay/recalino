@@ -163,8 +163,9 @@ export async function GET() { await helper(undefined as never); return new Respo
     // The reason claims only what the search resolves.
     expect(providerRow(real)?.reason).toContain("by a literal key in brackets");
     expect(providerRow(real)?.reason).toContain(
-      "any other use of a namespace object is an analysis failure",
+      "any other use of a namespace object, an imported name that names no export, a require made by createRequire that loads a source path, import = and export = are analysis failures",
     );
+    expect(providerRow(real)?.reason).toContain("export default of a name");
   });
 
   // S1 (review 051): every way of reaching evaluateAuxiliaryProvider from the cron route, by the
@@ -264,6 +265,127 @@ export async function GET() { await helper(undefined as never); return new Respo
       expect(row?.reason).toContain(USE);
       expect(failures).toContain(`unconnected claim path ${row?.site}`);
     });
+
+  // S1 (review 052): a module namespace object handed on as a default export, a module loaded by a
+  // require made with createRequire, and the TypeScript-only `import x = require` and `export =`.
+  // Each shape puts the use in a middle module and a real call in the cron route; the result is
+  // either "resolved" (the helper's path fails with the caller's line) or an explicit failure at
+  // the file and line of the use.
+  const MID = "apps/web/src/server/fixture-mid.ts";
+  const MID2 = "apps/web/src/server/fixture-mid2.ts";
+  const FROM_CRON = (path: string) =>
+    `../../../../server/${path.split("/").pop()?.replace(/\.ts$/, "")}`;
+  const nsDefault = (expression: string) =>
+    `import * as ev from "@recalino/core/eval";\nexport default ${expression};\n`;
+  const defaultCallers: Array<[string, string, Record<string, string>]> = [
+    [
+      "a default import read by a literal key",
+      `import d from "${FROM_CRON(MID)}";\n${call('d["evaluateAuxiliaryProvider"]')}`,
+      {},
+    ],
+    [
+      "import { default as d }, read by a dot",
+      `import { default as d } from "${FROM_CRON(MID)}";\n${call("d.evaluateAuxiliaryProvider")}`,
+      {},
+    ],
+    [
+      "export { default } from the middle module, then a default import",
+      `import d from "${FROM_CRON(MID2)}";\n${call("d.evaluateAuxiliaryProvider")}`,
+      { [MID2]: `export { default } from "./fixture-mid";\n` },
+    ],
+  ];
+  const wrapped: Array<[string, string]> = [
+    ["parentheses", "(ev)"],
+    ["as", "ev as typeof ev"],
+    ["satisfies", "ev satisfies typeof ev"],
+    ["non-null", "ev!"],
+    ["type assertion", "<typeof ev>ev"],
+    ["nested wrappers", "((ev as typeof ev)!)"],
+  ];
+  for (const [wrapper, expression] of wrapped)
+    for (const [caller, extra, files] of defaultCallers)
+      it(`S1 G1: resolves a namespace default export under ${wrapper}, through ${caller}`, () => {
+        const analysis = withCron(extra, { [MID]: nsDefault(expression), ...files });
+        const row = providerRow(analysis);
+        expect(row?.result).toBe("unconnected");
+        expect(row?.reason).toContain(
+          `evaluateAuxiliaryProvider is referenced from the release domain at ${USE}`,
+        );
+        expect(analysis.list.failures.join("\n")).toContain(`unconnected claim path ${row?.site}`);
+      });
+
+  const explicitShapes: Array<[string, string, string, number]> = [
+    ["G2 export default require()", `export default require("@recalino/core/eval");\n`, "d", 1],
+    ["G2 export default (require())", `export default (require("@recalino/core/eval"));\n`, "d", 1],
+    [
+      "G2 export default await import()",
+      `export default await import("@recalino/core/eval");\n`,
+      "d",
+      1,
+    ],
+    [
+      "G2 export default (await import())",
+      `export default (await import("@recalino/core/eval"));\n`,
+      "d",
+      1,
+    ],
+    [
+      "G3 const require = createRequire()",
+      `import { createRequire } from "node:module";\nconst require = createRequire(import.meta.url);\nexport const run = () => require("@recalino/core/eval").evaluateAuxiliaryProvider(undefined as never);\n`,
+      "run",
+      3,
+    ],
+    [
+      "G3 const q = createRequire(); q()",
+      `import { createRequire } from "node:module";\nconst q = createRequire(import.meta.url);\nexport const run = () => q("@recalino/core/eval").evaluateAuxiliaryProvider(undefined as never);\n`,
+      "run",
+      3,
+    ],
+    [
+      "G3 createRequire() called at once with a relative path",
+      `import { createRequire } from "node:module";\n\nexport const run = () => createRequire(import.meta.url)("./lesson-review-routes");\n`,
+      "run",
+      3,
+    ],
+    [
+      "G4 import x = require()",
+      `import x = require("@recalino/core/eval");\nexport const run = () => x.evaluateAuxiliaryProvider(undefined as never);\n`,
+      "run",
+      1,
+    ],
+    ["G4 export = ev", `import * as ev from "@recalino/core/eval";\nexport = ev;\n`, "d", 2],
+  ];
+  for (const [name, mid, binding, line] of explicitShapes)
+    it(`S1: fails explicitly, with the file and line of the use: ${name}`, () => {
+      const importLine =
+        binding === "d"
+          ? `import d from "${FROM_CRON(MID)}";\n${call("d.evaluateAuxiliaryProvider")}`
+          : `import { run } from "${FROM_CRON(MID)}";\n${call("run")}`;
+      const analysis = withCron(importLine, { [MID]: mid });
+      const failures = analysis.list.failures.join("\n");
+      expect(failures).toContain(`${MID}:${line}: `);
+      // Not "set aside" for zero references: the unresolved use may reach the helper.
+      const row = providerRow(analysis);
+      expect(row?.result).toBe("unconnected");
+      expect(failures).toContain(`unconnected claim path ${row?.site}`);
+    });
+
+  it("S1: fails an imported name that reaches no export, and keeps the head's own createRequire use", () => {
+    const analysis = withCron(
+      `import { notThere } from "${FROM_CRON(MID)}";\n${call("notThere")}`,
+      { [MID]: `export const here = 1;\n` },
+    );
+    expect(analysis.list.failures.join("\n")).toContain(
+      `${USE}: "notThere" is imported from ${MID} as "notThere", which names no export`,
+    );
+    // apps/web/src/server/pdf-preparer.ts uses createRequire only as nativeRequire.resolve.bind.
+    expect(real.list.failures).toEqual([]);
+    expect(
+      real.list.members.some((member) =>
+        real.closure(member.entry).has("apps/web/src/server/pdf-preparer.ts"),
+      ),
+    ).toBe(true);
+  });
 
   it("follows aliases, namespace access and values passed on, conservatively", () => {
     const route = "apps/web/src/app/api/fixture-alias/route.ts";

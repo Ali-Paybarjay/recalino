@@ -47,16 +47,89 @@ export const markerChunk = (value: string) =>
     `var n=r(200)},220:(e,t,r)=>{r.d(t,{M:()=>n});let n=${marker(value)}}};`,
   );
 
-function route(id: number, body: string): string {
+/** Chunk 310 with the marker module under another id. */
+export const markerChunkAt = (value: string, id: string) =>
+  BARREL_CHUNK.replace(
+    "var n=r(200)}};",
+    `var n=r(200)},${id}:(e,t,r)=>{r.d(t,{M:()=>n});let n=${marker(value)}}};`,
+  );
+
+interface RouteShape {
+  /** The bootstrap's start: `t.s=<start>`. */
+  start?: string;
+  /** The bootstrap's chunk call, `t.C(e)` by default. */
+  chunkCall?: string;
+  /** More module factories in the entry file, after the route's own. */
+  modules?: string;
+}
+
+function route(id: number, body: string, shape: RouteShape = {}): string {
+  const modules = shape.modules ? `,${shape.modules}` : "";
   return [
     `"use strict";(()=>{var e={};e.id=${id},e.ids=[${id}],`,
-    `e.modules={${id}0:(e,t,r)=>{r.r(t),r.d(t,{GET:()=>o});${body}}};`,
-    `var t=require("../../../../webpack-runtime.js");t.C(e);`,
-    `module.exports=t.X(0,[300],()=>t(t.s=${id}0))})();`,
+    `e.modules={${id}0:(e,t,r)=>{r.r(t),r.d(t,{GET:()=>o});${body}}${modules}};`,
+    `var t=require("../../../../webpack-runtime.js");${shape.chunkCall ?? "t.C(e)"};`,
+    `module.exports=t.X(0,[300],()=>t(t.s=${shape.start ?? `${id}0`}))})();`,
   ].join("");
 }
 
 const CALL = "(await (0,n.Ab)(null,[],{deadline:new Date";
+const PARSE_BUILD = (read: string) =>
+  `function s(){let e=${PARSE}(${read})?.[1]??"";return/^[0-9a-f]{40}$/.test(e)?e:void 0}`;
+const RUN = `let o=async()=>${CALL},build:s()}),new Response)`;
+const RUN_BARE = `let o=async()=>${CALL}}),new Response)`;
+
+/**
+ * S2 (review 052): cron entries for the rule-2 load shapes. The marker is in module 220 of chunk
+ * 310 (markerChunk) unless the shape says otherwise; each name is the review's.
+ */
+export const loadShapes = {
+  /** V2: r(220) inside a function nobody references. */
+  V2: () => route(1, `var n=r(200);function u(){return r(220)}${RUN_BARE}`),
+  /** V3: a chunk id in r.e(220), not a module id. */
+  V3: () => route(1, `var n=r(200);r.e(220);${RUN_BARE}`),
+  /** V4: a root that is not a literal, the marker module in the entry file itself. */
+  V4: (value: string) =>
+    route(1, `var n=r(200);${PARSE_BUILD(marker(value))}${RUN}`, { start: "k" }),
+  /** V4b: a literal root that names no factory. */
+  V4b: (value: string) =>
+    route(1, `var n=r(200);${PARSE_BUILD(marker(value))}${RUN}`, { start: "11" }),
+  /** X1: a mode number in r.t(210,19), with the marker module under id 19 (markerChunkAt). */
+  X1: () => route(1, `var n=r(200),g=r.t(210,19);${RUN_BARE}`),
+  /** X2: a nested function's parameter with the require name. */
+  X2: () => route(1, `var n=r(200);[1].map(r=>r.toFixed(220));${RUN_BARE}`),
+  /** X3: a nested module table inside the running module, never used. */
+  X3: () => route(1, `var n=r(200),q={5:(e,t,r)=>{r(220)}};${RUN_BARE}`),
+  /** X5: r(220) inside a function called only by another unreferenced function. */
+  X5: () => route(1, `var n=r(200);function u(){return r(220)}function w(){return u()}${RUN_BARE}`),
+  /** X6: the id as a number in another bootstrap call. */
+  X6: () => route(1, `var n=r(200);${RUN_BARE}`, { chunkCall: "t.C(e,220)" }),
+  /** X7: a lazy load stored in a variable nobody reads. */
+  X7: () => route(1, `var n=r(200);let L=()=>r(220);${RUN_BARE}`),
+  /** X8: a string equal to the id in a helper call. */
+  X8: () => route(1, `var n=r(200);r.o(n,"220");${RUN_BARE}`),
+  /** C1: a known literal root, the marker module in the entry file and never loaded. */
+  C1: (value: string) =>
+    route(1, `var n=r(200);${RUN_BARE}`, {
+      modules: `11:(e,t,r)=>{r.d(t,{M:()=>n});let n=${marker(value)}}`,
+    }),
+  /** X4: r(220) inside a factory nothing loads. */
+  X4: () => route(1, `var n=r(200);${RUN_BARE}`, { modules: `11:(e,t,r)=>{var g=r(220);t.M=g.M}` }),
+  /** X9: r(220) on the factory's own parameter, with `let r` in another inner block. */
+  X9: () =>
+    route(
+      1,
+      `var n=r(200);function s(){if(n){let r=1}let e=${PARSE}(r(220).M)?.[1]??"";return/^[0-9a-f]{40}$/.test(e)?e:void 0}${RUN}`,
+    ),
+  /** L1: a lazy load that the handler calls. */
+  L1: () => route(1, `var n=r(200);let L=()=>r(220);${PARSE_BUILD("L().M")}${RUN}`),
+  /** r.bind(r, 220) and r.t.bind(r, 220, 2), handed to a then the handler awaits. */
+  bound: () =>
+    route(
+      1,
+      `var n=r(200);async function L(){return(await Promise.resolve().then(r.bind(r,220))).M}${PARSE_BUILD("await L()").replace("function s", "async function s")}let o=async()=>${CALL},build:await s()}),new Response)`,
+    ),
+};
 
 export const routes = {
   cron: (value: string) =>

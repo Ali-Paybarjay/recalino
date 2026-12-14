@@ -147,42 +147,96 @@ function bindsName(binding: ts.BindingName, name: string): boolean {
   );
 }
 
-/** Names a scope node declares itself: parameters, and declarations not inside nested functions. */
-function declares(scope: ts.Node, name: string): boolean {
-  if (isFunctionLike(scope)) {
-    for (const parameter of scope.parameters) if (bindsName(parameter.name, name)) return true;
-    if (ts.isFunctionExpression(scope) && scope.name?.text === name) return true;
-  }
-  if (ts.isCatchClause(scope) && scope.variableDeclaration)
-    if (bindsName(scope.variableDeclaration.name, name)) return true;
-  const body = isFunctionLike(scope) ? scope.body : scope;
-  if (!body) return false;
-  let found = false;
-  const visit = (node: ts.Node) => {
-    if (found) return;
-    if (node !== body && (isFunctionLike(node) || ts.isClassLike(node))) {
-      const declared = ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node);
-      if (declared && node.name?.text === name) found = true;
-      return;
-    }
-    if (ts.isVariableDeclaration(node) && bindsName(node.name, name)) found = true;
-    ts.forEachChild(node, visit);
-  };
-  ts.forEachChild(body, visit);
-  return found;
-}
+const isLexical = (list: ts.VariableDeclarationList) =>
+  (list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0;
 
-function declaresBlock(node: ts.Node, name: string): boolean {
-  if (!ts.isBlock(node)) return declares(node, name);
-  return node.statements.some((statement) => {
-    if (ts.isVariableStatement(statement)) {
-      const scoped = statement.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const);
-      const list = statement.declarationList.declarations;
-      return scoped !== 0 && list.some((declaration) => bindsName(declaration.name, name));
-    }
+/** let, const, function and class among a block's own statements (and var there too). */
+function declaresAmong(statements: ts.NodeArray<ts.Statement>, name: string): boolean {
+  return statements.some((statement) => {
+    if (ts.isVariableStatement(statement))
+      return statement.declarationList.declarations.some((declaration) =>
+        bindsName(declaration.name, name),
+      );
     const declared = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement);
     return declared && statement.name?.text === name;
   });
+}
+
+/** `var` anywhere in a function body, outside nested functions and classes. */
+function declaresVar(body: ts.Node, name: string): boolean {
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (found) return;
+    if (node !== body && (isFunctionLike(node) || ts.isClassLike(node))) return;
+    if (
+      ts.isVariableDeclarationList(node) &&
+      !isLexical(node) &&
+      node.declarations.some((declaration) => bindsName(declaration.name, name))
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return found;
+}
+
+/** A node that opens a scope: a function, a block, a catch clause or a for loop. */
+const isScoping = (node: ts.Node) =>
+  isFunctionLike(node) ||
+  ts.isBlock(node) ||
+  ts.isCatchClause(node) ||
+  ts.isForStatement(node) ||
+  ts.isForInStatement(node) ||
+  ts.isForOfStatement(node);
+
+/**
+ * Names a scope node declares itself. A function: its parameters, its own name (a function
+ * expression), `var` anywhere in its body outside nested functions, and let, const, function and
+ * class among its body's own statements. A block: let, const, function and class among its own
+ * statements, not in blocks inside it. A catch clause: its variable. A for loop: a let or const
+ * in its head. A let in an inner block is that block's, not the function's.
+ */
+function declares(scope: ts.Node, name: string): boolean {
+  if (ts.isCatchClause(scope))
+    return (
+      scope.variableDeclaration !== undefined && bindsName(scope.variableDeclaration.name, name)
+    );
+  if (ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) {
+    const head = scope.initializer;
+    return (
+      head !== undefined &&
+      ts.isVariableDeclarationList(head) &&
+      isLexical(head) &&
+      head.declarations.some((declaration) => bindsName(declaration.name, name))
+    );
+  }
+  if (ts.isBlock(scope))
+    return scope.statements.some((statement) => {
+      if (ts.isVariableStatement(statement))
+        return (
+          isLexical(statement.declarationList) &&
+          statement.declarationList.declarations.some((declaration) =>
+            bindsName(declaration.name, name),
+          )
+        );
+      const declared = ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement);
+      return declared && statement.name?.text === name;
+    });
+  if (!isFunctionLike(scope)) return false;
+  for (const parameter of scope.parameters) if (bindsName(parameter.name, name)) return true;
+  if (ts.isFunctionExpression(scope) && scope.name?.text === name) return true;
+  const body = scope.body;
+  if (!body || !ts.isBlock(body)) return false;
+  return declaresAmong(body.statements, name) || declaresVar(body, name);
+}
+
+/** The node whose scope a name declared at or above `from` lives in. */
+function scopeOf(from: ts.Node, name: string): ts.Node | undefined {
+  for (let current: ts.Node | undefined = from; current; current = current.parent)
+    if (ts.isSourceFile(current) || (isScoping(current) && declares(current, name))) return current;
+  return undefined;
 }
 
 /**
@@ -193,8 +247,7 @@ function shadowed(call: ts.Node, scope: ts.Node, name: string, definition: ts.No
   for (let current = call.parent; current && current !== scope; current = current.parent) {
     if (current.parent === scope && ts.isBlock(current)) continue;
     if (within(current, definition)) continue;
-    const scoping = isFunctionLike(current) || ts.isCatchClause(current) || ts.isBlock(current);
-    if (scoping && declaresBlock(current, name)) return true;
+    if (isScoping(current) && declares(current, name)) return true;
   }
   return false;
 }
@@ -358,13 +411,7 @@ function definitionOf(destination: Destination, file: string, node: ts.Node): De
     name = parent.left.text;
     scopeFrom = parent;
   }
-  let scope: ts.Node | undefined;
-  for (let current: ts.Node | undefined = scopeFrom; current && name; current = current.parent) {
-    if (ts.isSourceFile(current) || (isFunctionLike(current) && declares(current, name))) {
-      scope = current;
-      break;
-    }
-  }
+  const scope = name ? scopeOf(scopeFrom, name) : undefined;
   return { destination, file, node, name, scope, module: moduleFactory(node)?.id };
 }
 
@@ -526,13 +573,20 @@ export function markerValues(path: string, reader: Reader | OutputFiles): string
 // writes it), the same for stage A and stage C because both read the files of the same build:
 // (1) every module is a factory `<literal id>: (module, exports, require) => {...}` (or a method
 // with a literal name) in the entrypoint or in a file it loads; (2) the entrypoint's own bootstrap
-// code, outside the factories, names its first module by a literal: a call argument (`r(123)`) or
-// `<runtime>.s = 123`; (3) a factory loads another module by a literal id in a call through its
-// third parameter: `r(123)`, `r.t(123)`, `r.bind(r, 123)`. A module no factory reached that way
-// does not run, so its markers do not count. Inside a running module a marker counts when every
-// function, class or variable that holds it is referenced, outside itself and not shadowed, from
-// code that counts in turn; an anonymous function (a callback, an export getter) counts with the
-// code around it. A marker outside every factory counts only in the entrypoint file.
+// code, outside the factories, starts its first module by `<runtime>.s = <literal id>`, and that id
+// names a factory of the output's files: an entry with no such start, with a start that is not a
+// literal, or with one that names no factory fails (entry_root_unknown) and nothing is taken to
+// run; a number in any other bootstrap call is not a start; (3) a factory loads another module by
+// a call through its own third parameter (not a name that only matches it), with the module id as
+// a literal: `r(id)`, `r.t(id, mode)`, `r.bind(r, id)` or `r.t.bind(r, id, mode)`, and only the id
+// argument counts; a chunk id in `r.e(id)`, a mode number or a string in another helper call is
+// not a load; (4) a load counts only in code the module reaches, by the same rule as a marker
+// below. A call the analysis does not classify loads nothing, so a module no load reached does not
+// run and its markers do not count. Inside a running module a marker counts when every function,
+// class or variable that holds it is referenced, outside itself and not shadowed, from code that
+// counts in turn; an anonymous function (a callback, an export getter) counts with the code around
+// it. A let or const in a block binds the name in that block only. A marker outside every factory
+// counts only in the entrypoint file.
 
 /** A module factory, as a property with a function value or as a method with a literal name. */
 function asModuleFactory(node: ts.Node): Factory | undefined {
@@ -553,22 +607,33 @@ function outermostFactory(node: ts.Node): Factory | undefined {
   return found;
 }
 
-function rootName(expression: ts.Expression): string | undefined {
-  let current = unwrapCallee(expression);
-  while (ts.isPropertyAccessExpression(current) || ts.isElementAccessExpression(current))
-    current = unwrapCallee(current.expression);
-  return ts.isIdentifier(current) ? current.text : undefined;
-}
+const isName = (node: ts.Node | undefined, name: string) =>
+  node !== undefined && ts.isIdentifier(node) && node.text === name;
 
-/** Literal ids in call arguments, not inside functions passed as arguments. */
-function argumentIds(call: ts.CallExpression): string[] {
-  const ids: string[] = [];
-  const visit = (node: ts.Node) => {
-    if (isLiteralId(node)) ids.push(node.text);
-    else if (!isFunctionLike(node)) ts.forEachChild(node, visit);
-  };
-  for (const argument of call.arguments) visit(argument);
-  return ids;
+/**
+ * The module id a call loads through the require name `req`, in the four shapes the server output
+ * writes: `r(id)`, `r.t(id, mode)`, `r.bind(r, id)` and `r.t.bind(r, id, mode)`. Only the
+ * argument that is the module id counts; whether `req` is the factory's own is checked apart.
+ */
+function loadedId(call: ts.CallExpression, req: string): string | undefined {
+  const callee = call.expression;
+  const [first, second] = call.arguments;
+  if (isName(callee, req))
+    return call.arguments.length === 1 && isLiteralId(first) ? first.text : undefined;
+  if (!ts.isPropertyAccessExpression(callee)) return undefined;
+  const property = callee.name.text;
+  if (property === "t" && isName(callee.expression, req))
+    return isLiteralId(first) ? first.text : undefined;
+  if (property !== "bind" || !isName(first, req) || !isLiteralId(second)) return undefined;
+  const target = callee.expression;
+  if (isName(target, req)) return call.arguments.length === 2 ? second.text : undefined;
+  if (
+    ts.isPropertyAccessExpression(target) &&
+    target.name.text === "t" &&
+    isName(target.expression, req)
+  )
+    return second.text;
+  return undefined;
 }
 
 function isReferenceName(node: ts.Identifier): boolean {
@@ -665,14 +730,26 @@ class Reach {
     return found;
   }
 
+  /**
+   * The module ids a factory loads: a call through its own require parameter (not a name that only
+   * matches it, as a nested function's parameter), in one of four shapes, in code the module
+   * reaches. Any other call (r.e(id) for a chunk, r.o(...), a mode number) is not a load.
+   */
   private loads(factory: Factory): string[] {
     let ids = this.edges.get(factory.factory);
     if (!ids) {
       const found: string[] = [];
       const req = requireParam(factory.factory);
       const visit = (node: ts.Node) => {
-        if (ts.isCallExpression(node) && req && rootName(node.expression) === req)
-          found.push(...argumentIds(node));
+        if (ts.isCallExpression(node) && req) {
+          const id = loadedId(node, req);
+          if (
+            id !== undefined &&
+            !shadowed(node, factory.factory, req, factory.factory) &&
+            this.liveIn(node, factory.factory)
+          )
+            found.push(id);
+        }
         ts.forEachChild(node, visit);
       };
       if (req && factory.factory.body) visit(factory.factory.body);
@@ -682,8 +759,12 @@ class Reach {
     return ids;
   }
 
-  /** The module factories that run when the output's entrypoint is loaded. */
-  running(unit: OutputUnit): Set<ts.Node> {
+  /**
+   * The module factories that run when the output's entrypoint is loaded, from the bootstrap's
+   * start `<runtime>.s = <literal>`; a problem when the entry has no such start, or one that names
+   * no factory of its files.
+   */
+  running(unit: OutputUnit): { running: Set<ts.Node>; problem: string | undefined } {
     const byId = new Map<string, Factory[]>();
     for (const file of unit.files)
       for (const factory of this.fileFactories(file))
@@ -691,32 +772,40 @@ class Reach {
     const entry = realPath(unit.entry);
     const source = this.output.text(entry) === undefined ? undefined : this.output.parsed(entry);
     const roots: string[] = [];
+    const unknown: string[] = [];
     const bootstrap = (node: ts.Node) => {
       if (asModuleFactory(node)) return;
-      if (ts.isCallExpression(node))
-        for (const argument of node.arguments) if (isLiteralId(argument)) roots.push(argument.text);
       if (
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isPropertyAccessExpression(node.left) &&
-        node.left.name.text === "s" &&
-        isLiteralId(node.right)
-      )
-        roots.push(node.right.text);
+        ts.isIdentifier(node.left.expression) &&
+        node.left.name.text === "s"
+      ) {
+        if (isLiteralId(node.right)) roots.push(node.right.text);
+        else unknown.push(node.getText(source));
+      }
       ts.forEachChild(node, bootstrap);
     };
     if (source) bootstrap(source);
-    let queue = roots.flatMap((id) => byId.get(id) ?? []);
-    // An entrypoint that names no module of its files runs its own factories.
-    if (queue.length === 0) queue = this.fileFactories(entry);
+    let problem: string | undefined;
+    const missing = roots.filter((id) => !byId.has(id));
+    if (!source) problem = "the entrypoint cannot be read";
+    else if (roots.length === 0)
+      problem = "no `<runtime>.s = <literal>` start outside the module factories";
+    else if (unknown.length > 0) problem = `a start that is not a literal: ${unknown.join(", ")}`;
+    else if (missing.length > 0)
+      problem = `start ${missing.join(", ")} names no module factory of its files`;
     const running = new Set<ts.Node>();
+    // With a problem, nothing is taken to run: no assumption stands in for the start.
+    const queue = problem ? [] : roots.flatMap((id) => byId.get(id) ?? []);
     while (queue.length > 0) {
       const factory = queue.shift() as Factory;
       if (running.has(factory.factory)) continue;
       running.add(factory.factory);
       for (const id of this.loads(factory)) queue.push(...(byId.get(id) ?? []));
     }
-    return running;
+    return { running, problem };
   }
 
   /** A marker counts: its module runs, and the code that holds it is reached. */
@@ -745,12 +834,7 @@ class Reach {
       this.cut = true;
       return false;
     }
-    let scope: ts.Node | undefined;
-    for (let current: ts.Node | undefined = holder.scopeFrom; current; current = current.parent)
-      if (ts.isSourceFile(current) || (isFunctionLike(current) && declares(current, name))) {
-        scope = current;
-        break;
-      }
+    const scope = scopeOf(holder.scopeFrom, name);
     if (!scope) return false;
     const outerCut = this.cut;
     this.cut = false;
@@ -855,7 +939,8 @@ export function checkOutputs(input: CheckInput): CheckResult {
     });
     // Rule 2: at least one marker in executable code the entrypoint reaches, in the entrypoint or
     // the files it loads. Rules 3 and 4 read every marker of those files, reached or not.
-    const running = reach.running(output);
+    const { running, problem } = reach.running(output);
+    if (problem) reasons.push(`entry_root_unknown: ${member.output} (${problem})`);
     let found = 0;
     const unreached: string[] = [];
     for (const file of output.files) {
