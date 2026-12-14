@@ -552,6 +552,16 @@ export interface OpaqueUse {
   text: string;
 }
 
+/**
+ * Names through which code can reach a require function or run text as code. Outside the known
+ * forms (references()), every place they occur in a module of the release domain is an analysis
+ * failure that may load any module.
+ */
+const LOADER_NAMES = new Set(["require", "createRequire", "getBuiltinModule", "eval", "Function"]);
+const NODE_MODULE = new Set(["node:module", "module"]);
+const BUNDLER_REQUIRE = "__non_webpack_require__";
+const hasNodeModulesSegment = (path: string) => /(^|[\\/])node_modules([\\/]|$)/.test(path);
+
 /** The literal text of a property key, or undefined when the key is computed from a non-literal. */
 function literalKey(name: ts.PropertyName | ts.Expression): string | undefined {
   if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name))
@@ -759,21 +769,31 @@ function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []
     return false;
   };
 
-  /** A call of a require function made by createRequire: a package outside the source passes. */
-  const requireCall = (call: ts.CallExpression) => {
+  /**
+   * A call of a require function made by createRequire (or the bundler's own require): a package
+   * outside the source passes; a source path, a path with a node_modules segment (it may name a
+   * source file under another path) or a path that is not a literal fails.
+   */
+  const requireCall = (
+    call: ts.CallExpression,
+    what = "a require function made by createRequire",
+  ) => {
     const [argument] = call.arguments;
     if (
       call.arguments.length === 1 &&
       argument &&
       ts.isStringLiteralLike(argument) &&
-      !isWorkspaceSpecifier(argument.text)
+      !isWorkspaceSpecifier(argument.text) &&
+      !hasNodeModulesSegment(argument.text)
     )
       return;
     const literal = argument && ts.isStringLiteralLike(argument) ? argument.text : undefined;
     unresolved(
       call,
-      literal === undefined ? null : graph.resolve(module.path, literal),
-      `a require function made by createRequire loads ${literal === undefined ? "a path that is not a literal" : `"${literal}"`}, which this analysis does not follow`,
+      literal === undefined || hasNodeModulesSegment(literal)
+        ? null
+        : graph.resolve(module.path, literal),
+      `${what} loads ${literal === undefined ? "a path that is not a literal" : `"${literal}"`}, which this analysis does not follow`,
     );
   };
 
@@ -843,7 +863,179 @@ function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []
     requireUse(value, undefined);
   };
 
+  // S1 (rework 6): every other way to reach a require function fails explicitly, for any module.
+  const anyModule = (node: ts.Node, text: string) => unresolved(node, null, text);
+
+  /** The node (an identifier or `x.createRequire`) is the callee of a createRequire call. */
+  const createRequireCallee = (node: ts.Node): boolean => {
+    const value = outermost(node);
+    const parent = value.parent;
+    return (
+      ts.isCallExpression(parent) &&
+      unwrap(parent.expression) === unwrap(value as ts.Expression) &&
+      isCreateRequire(parent.expression)
+    );
+  };
+
+  /**
+   * An import or export declaration. Known: `import { createRequire }` (also renamed), a namespace
+   * import and a default import from node:module. Any other name imported from node:module, any
+   * export from it, a loader name imported or exported through another module, and a specifier with
+   * a node_modules segment fail.
+   */
+  const declaration = (node: ts.ImportDeclaration | ts.ExportDeclaration) => {
+    const specifier =
+      node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)
+        ? node.moduleSpecifier.text
+        : undefined;
+    if (ts.isImportDeclaration(node)) {
+      const clause = node.importClause;
+      if (!clause || clause.isTypeOnly || specifier === undefined) return;
+      if (hasNodeModulesSegment(specifier))
+        anyModule(node, `an import of "${specifier}", a path with a node_modules segment`);
+      const bindings = clause.namedBindings;
+      if (!bindings || !ts.isNamedImports(bindings)) return;
+      for (const element of bindings.elements) {
+        if (element.isTypeOnly) continue;
+        const imported = (element.propertyName ?? element.name).text;
+        if (NODE_MODULE.has(specifier) ? imported !== "createRequire" : LOADER_NAMES.has(imported))
+          anyModule(
+            element,
+            `"${imported}" is imported from "${specifier}", which this analysis does not follow`,
+          );
+      }
+      return;
+    }
+    if (node.isTypeOnly) return;
+    if (
+      specifier !== undefined &&
+      (NODE_MODULE.has(specifier) || hasNodeModulesSegment(specifier))
+    ) {
+      anyModule(node, `an export from "${specifier}", which this analysis does not follow`);
+      return;
+    }
+    const clause = node.exportClause;
+    if (clause && ts.isNamedExports(clause))
+      for (const element of clause.elements) {
+        if (element.isTypeOnly) continue;
+        const names = [element.name.text, (element.propertyName ?? element.name).text];
+        const name = names.find((text) => LOADER_NAMES.has(text) || text === BUNDLER_REQUIRE);
+        if (name !== undefined)
+          anyModule(element, `"${name}" is exported, which this analysis does not follow`);
+      }
+  };
+
+  /**
+   * An identifier named require, createRequire, getBuiltinModule, eval or Function. Known: a free
+   * `require` called directly with one literal path, and createRequire as the callee of a call on
+   * its import from node:module. A declared name is not a read (a require made by createRequire is
+   * followed by requireFunction). Any other reference, property read or destructuring fails.
+   */
+  const loaderName = (node: ts.Identifier) => {
+    const parent = node.parent;
+    const name = node.text;
+    if (ts.isPropertyAccessExpression(parent) && parent.name === node) {
+      if (name === "createRequire" && createRequireCallee(parent)) return;
+      anyModule(parent, `a read of the property "${name}", which this analysis does not follow`);
+      return;
+    }
+    if (ts.isBindingElement(parent)) {
+      anyModule(parent, `"${name}" is taken by destructuring, which this analysis does not follow`);
+      return;
+    }
+    if (isNotAReference(node)) return;
+    if (name === "require") {
+      // A require declared in the module (by createRequire) is followed through its uses.
+      if (graph.resolveIdentifier(module, "require") !== null) return;
+      const [argument] = ts.isCallExpression(parent) ? parent.arguments : [];
+      if (
+        ts.isCallExpression(parent) &&
+        parent.expression === node &&
+        parent.arguments.length === 1 &&
+        argument &&
+        ts.isStringLiteralLike(argument)
+      )
+        return;
+      anyModule(
+        node,
+        `"require" is used other than as a direct call with a literal path, which this analysis does not follow`,
+      );
+      return;
+    }
+    if (name === "createRequire" && createRequireCallee(node)) return;
+    anyModule(node, `"${name}" is used in a way this analysis does not follow`);
+  };
+
+  /**
+   * Another reference to an import of node:module: an alias of createRequire only as the callee of
+   * a call, a namespace or default import only as the object of `.createRequire(...)`.
+   */
+  const nodeModuleUse = (node: ts.Identifier) => {
+    if (node.text === "createRequire") return;
+    const binding = module.imports.get(node.text);
+    if (!binding || binding.module !== null || !NODE_MODULE.has(binding.specifier)) return;
+    if (binding.name === "createRequire") {
+      if (!createRequireCallee(node))
+        anyModule(node, `createRequire (as "${node.text}") is used other than as a callee`);
+      return;
+    }
+    if (binding.name !== "*" && binding.name !== "default") return;
+    const value = outermost(node);
+    const parent = value.parent;
+    if (
+      ts.isPropertyAccessExpression(parent) &&
+      parent.expression === value &&
+      parent.name.text === "createRequire" &&
+      createRequireCallee(parent)
+    )
+      return;
+    anyModule(
+      value,
+      `the module ${binding.specifier} is used other than by .createRequire(...), which this analysis does not follow`,
+    );
+  };
+
+  /**
+   * The bundler's own require: known as a typeof operand, and as a branch of a conditional whose
+   * other branch is a createRequire call (the value is followed by requireFunction). A call is a
+   * require call; anything else fails.
+   */
+  const bundlerRequire = (node: ts.Identifier) => {
+    const value = outermost(node);
+    const parent = value.parent;
+    if (ts.isTypeOfExpression(parent)) return;
+    if (ts.isConditionalExpression(parent) && parent.condition !== value) {
+      const other = unwrap(parent.whenTrue === value ? parent.whenFalse : parent.whenTrue);
+      if (ts.isCallExpression(other) && isCreateRequire(other.expression)) return;
+    }
+    if (
+      ts.isCallExpression(parent) &&
+      unwrap(parent.expression) === unwrap(value as ts.Expression)
+    ) {
+      requireCall(parent, BUNDLER_REQUIRE);
+      return;
+    }
+    anyModule(value, `${BUNDLER_REQUIRE} is used in a way this analysis does not follow`);
+  };
+
+  /** A literal key naming a loader: `x["require"]`, `{ ["createRequire"]: c } = m`. */
+  const loaderKey = (node: ts.Node) => {
+    let key: string | undefined;
+    if (ts.isElementAccessExpression(node)) {
+      const argument = unwrap(node.argumentExpression);
+      if (ts.isStringLiteralLike(argument)) key = argument.text;
+    } else if (
+      ts.isBindingElement(node) &&
+      node.propertyName &&
+      !ts.isIdentifier(node.propertyName)
+    )
+      key = literalKey(node.propertyName);
+    if (key !== undefined && (LOADER_NAMES.has(key) || key === BUNDLER_REQUIRE))
+      anyModule(node, `a read of the property "${key}", which this analysis does not follow`);
+  };
+
   const visit = (node: ts.Node) => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) declaration(node);
     if (isTypeOnly(node)) return;
     if (ts.isCallExpression(node)) {
       const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
@@ -854,10 +1046,18 @@ function references(graph: Graph, module: ParsedModule, opaque: OpaqueUse[] = []
       const [argument] = node.arguments;
       if ((dynamicImport || required) && argument && ts.isStringLiteralLike(argument)) {
         const target = graph.resolve(module.path, argument.text);
-        if (target && dynamicImport) namespacePromise(node, target);
+        if (NODE_MODULE.has(argument.text) || hasNodeModulesSegment(argument.text))
+          anyModule(node, `a load of "${argument.text}", which this analysis does not follow`);
+        else if (target && dynamicImport) namespacePromise(node, target);
         else if (target) namespaceValue(node, target);
       }
       if (isCreateRequire(node.expression)) requireFunction(node);
+    }
+    loaderKey(node);
+    if (ts.isIdentifier(node) && LOADER_NAMES.has(node.text)) loaderName(node);
+    if (ts.isIdentifier(node) && !isNotAReference(node)) {
+      if (node.text === BUNDLER_REQUIRE) bundlerRequire(node);
+      nodeModuleUse(node);
     }
     if (ts.isIdentifier(node) && !isNotAReference(node)) {
       const origin = graph.resolveIdentifier(module, node.text);
@@ -1109,7 +1309,10 @@ export function analyzeRunnerContexts(options: AnalyzeOptions = {}): Analysis {
           `read by a dot, by a literal key in brackets or by destructuring with literal keys; any ` +
           `other use of a namespace object, an imported name that names no export, a require made ` +
           `by createRequire that loads a source path, import = and export = are analysis failures, ` +
-          `and none reaches this module; found 0. build: ${source.build}`;
+          `and so are any use of require other than a direct call with a literal path, a read of a ` +
+          `require property, createRequire or getBuiltinModule outside the known forms, eval, the ` +
+          `Function constructor and a path with a node_modules segment; none reaches this module; ` +
+          `found 0. build: ${source.build}`;
       } else {
         result = "unconnected";
         const parts: string[] = [];

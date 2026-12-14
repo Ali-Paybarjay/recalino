@@ -572,11 +572,15 @@ export function markerValues(path: string, reader: Reader | OutputFiles): string
 // Rule 2's reach. Assumptions about the bundler's server output (webpack, as `next build --webpack`
 // writes it), the same for stage A and stage C because both read the files of the same build:
 // (1) every module is a factory `<literal id>: (module, exports, require) => {...}` (or a method
-// with a literal name) in the entrypoint or in a file it loads; (2) the entrypoint's own bootstrap
-// code, outside the factories, starts its first module by `<runtime>.s = <literal id>`, and that id
-// names a factory of the output's files: an entry with no such start, with a start that is not a
-// literal, or with one that names no factory fails (entry_root_unknown) and nothing is taken to
-// run; a number in any other bootstrap call is not a start; (3) a factory loads another module by
+// with a literal name) in the entrypoint or in a file it loads, and no two factories of one output
+// share an id (module_id_duplicate, and nothing is taken to run); (2) the entrypoint's own bootstrap
+// code, outside the factories, starts its first module by `<runtime>.s = <literal id>`: the only
+// `.s = …` outside the factories, on the one name bound to `require("…webpack-runtime.js")`, the
+// only argument of a call of that name (`t(t.s=id)`), in code the bootstrap reaches, and naming a
+// factory of the output's files. Anything else (no start, a start that is not a literal, two
+// starts, a start on another object, one not given to the runtime call, one in a function nothing
+// references, one that names no factory) fails (entry_root_unknown) and nothing is taken to run;
+// a number in any other bootstrap call is not a start; (3) a factory loads another module by
 // a call through its own third parameter (not a name that only matches it), with the module id as
 // a literal: `r(id)`, `r.t(id, mode)`, `r.bind(r, id)` or `r.t.bind(r, id, mode)`, and only the id
 // argument counts; a chunk id in `r.e(id)`, a mode number or a string in another helper call is
@@ -584,8 +588,10 @@ export function markerValues(path: string, reader: Reader | OutputFiles): string
 // below. A call the analysis does not classify loads nothing, so a module no load reached does not
 // run and its markers do not count. Inside a running module a marker counts when every function,
 // class or variable that holds it is referenced, outside itself and not shadowed, from code that
-// counts in turn; an anonymous function (a callback, an export getter) counts with the code around
-// it. A let or const in a block binds the name in that block only. A marker outside every factory
+// counts in turn; an object or array literal that is a variable's value is such a holder, so a
+// function inside it counts only when that variable is read; any other anonymous function (a
+// callback, an export getter) counts with the code around it. Control flow inside a reached
+// function is not weighed. A let or const in a block binds the name in that block only. A marker outside every factory
 // counts only in the entrypoint file.
 
 /** A module factory, as a property with a function value or as a method with a literal name. */
@@ -673,7 +679,11 @@ interface Holder {
   scopeFrom: ts.Node;
 }
 
-/** The name a node is held by when it is a named function or class, or a variable's literal. */
+/**
+ * The name a node is held by when it is a named function or class, or a variable's literal: a
+ * string, a function, a class, or an object or array literal (class B, rework 6: a function inside
+ * such a literal counts only when the variable is read).
+ */
 function holderOf(node: ts.Node): Holder | undefined {
   if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name)
     return { name: node.name.text, declaration: node, scopeFrom: node.parent };
@@ -681,7 +691,9 @@ function holderOf(node: ts.Node): Holder | undefined {
     ts.isStringLiteralLike(node) ||
     ts.isArrowFunction(node) ||
     ts.isFunctionExpression(node) ||
-    ts.isClassExpression(node);
+    ts.isClassExpression(node) ||
+    ts.isObjectLiteralExpression(node) ||
+    ts.isArrayLiteralExpression(node);
   if (!value) return undefined;
   let outer: ts.Node = node;
   while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
@@ -700,6 +712,45 @@ function holderOf(node: ts.Node): Holder | undefined {
   )
     return { name: parent.left.text, declaration: parent, scopeFrom: parent };
   return undefined;
+}
+
+/** `require("…webpack-runtime.js")`: the call that loads the bundler's runtime in an entrypoint. */
+function isRuntimeRequire(node: ts.Node): node is ts.CallExpression {
+  const [argument] = ts.isCallExpression(node) ? node.arguments : [];
+  return (
+    ts.isCallExpression(node) &&
+    isName(node.expression, "require") &&
+    node.arguments.length === 1 &&
+    argument !== undefined &&
+    ts.isStringLiteralLike(argument) &&
+    /(^|\/)webpack-runtime\.js$/.test(argument.text)
+  );
+}
+
+/** The left side of a start: `<object>.s` or `<object>["s"]`, on any object. */
+function isStartTarget(
+  node: ts.Expression,
+): node is ts.PropertyAccessExpression | ts.ElementAccessExpression {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text === "s";
+  return (
+    ts.isElementAccessExpression(node) &&
+    ts.isStringLiteralLike(node.argumentExpression) &&
+    node.argumentExpression.text === "s"
+  );
+}
+
+/** The variable a runtime load is the whole value of: `var t = require("…webpack-runtime.js")`. */
+function runtimeBinding(
+  load: ts.CallExpression,
+): (ts.VariableDeclaration & { name: ts.Identifier }) | undefined {
+  let value: ts.Node = load;
+  while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+  const parent = value.parent;
+  return ts.isVariableDeclaration(parent) &&
+    parent.initializer === value &&
+    ts.isIdentifier(parent.name)
+    ? (parent as ts.VariableDeclaration & { name: ts.Identifier })
+    : undefined;
 }
 
 class Reach {
@@ -761,51 +812,103 @@ class Reach {
 
   /**
    * The module factories that run when the output's entrypoint is loaded, from the bootstrap's
-   * start `<runtime>.s = <literal>`; a problem when the entry has no such start, or one that names
-   * no factory of its files.
+   * start. The start counts only when it is the one `.s = …` assignment outside the factories, its
+   * value a literal id, on the one name bound to `require("…webpack-runtime.js")`, the only argument
+   * of a call of that same name, in code the bootstrap reaches, and naming a factory of the
+   * output's files. Anything else is a problem (entry_root_unknown) and nothing is taken to run.
+   * Two factories with one id in the output's files are a problem of their own (duplicates).
    */
-  running(unit: OutputUnit): { running: Set<ts.Node>; problem: string | undefined } {
-    const byId = new Map<string, Factory[]>();
-    for (const file of unit.files)
+  running(unit: OutputUnit): {
+    running: Set<ts.Node>;
+    problem: string | undefined;
+    duplicates: Array<{ id: string; files: string[] }>;
+  } {
+    const byId = new Map<string, Array<{ factory: Factory; file: string }>>();
+    for (const file of [...new Set(unit.files.map(realPath))])
       for (const factory of this.fileFactories(file))
-        byId.set(factory.id, [...(byId.get(factory.id) ?? []), factory]);
+        byId.set(factory.id, [...(byId.get(factory.id) ?? []), { factory, file }]);
+    const duplicates = [...byId.entries()]
+      .filter(([, found]) => found.length > 1)
+      .map(([id, found]) => ({ id, files: found.map((item) => item.file) }));
     const entry = realPath(unit.entry);
     const source = this.output.text(entry) === undefined ? undefined : this.output.parsed(entry);
-    const roots: string[] = [];
-    const unknown: string[] = [];
+    const runtimes: ts.CallExpression[] = [];
+    const starts: ts.BinaryExpression[] = [];
     const bootstrap = (node: ts.Node) => {
       if (asModuleFactory(node)) return;
+      if (isRuntimeRequire(node)) runtimes.push(node);
       if (
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-        ts.isPropertyAccessExpression(node.left) &&
-        ts.isIdentifier(node.left.expression) &&
-        node.left.name.text === "s"
-      ) {
-        if (isLiteralId(node.right)) roots.push(node.right.text);
-        else unknown.push(node.getText(source));
-      }
+        isStartTarget(node.left)
+      )
+        starts.push(node);
       ts.forEachChild(node, bootstrap);
     };
     if (source) bootstrap(source);
-    let problem: string | undefined;
-    const missing = roots.filter((id) => !byId.has(id));
-    if (!source) problem = "the entrypoint cannot be read";
-    else if (roots.length === 0)
-      problem = "no `<runtime>.s = <literal>` start outside the module factories";
-    else if (unknown.length > 0) problem = `a start that is not a literal: ${unknown.join(", ")}`;
-    else if (missing.length > 0)
-      problem = `start ${missing.join(", ")} names no module factory of its files`;
+    const text = (node: ts.Node) => node.getText(source).replace(/\s+/g, "");
+    const problem = source ? this.startProblem(source, runtimes, starts, byId, text) : undefined;
     const running = new Set<ts.Node>();
-    // With a problem, nothing is taken to run: no assumption stands in for the start.
-    const queue = problem ? [] : roots.flatMap((id) => byId.get(id) ?? []);
+    // With a problem, or with two factories of one id, nothing is taken to run: no assumption
+    // stands in for the start or for the module a load names.
+    const root = starts[0]?.right;
+    const queue =
+      !source || problem || duplicates.length > 0 || !root || !isLiteralId(root)
+        ? []
+        : (byId.get(root.text) ?? []).map((item) => item.factory);
     while (queue.length > 0) {
       const factory = queue.shift() as Factory;
       if (running.has(factory.factory)) continue;
       running.add(factory.factory);
-      for (const id of this.loads(factory)) queue.push(...(byId.get(id) ?? []));
+      for (const id of this.loads(factory))
+        queue.push(...(byId.get(id) ?? []).map((item) => item.factory));
     }
-    return { running, problem };
+    return {
+      running,
+      problem: source ? problem : "the entrypoint cannot be read",
+      duplicates,
+    };
+  }
+
+  /** Why the bootstrap's start is not the one known start, or undefined when it is. */
+  private startProblem(
+    source: ts.SourceFile,
+    runtimes: ts.CallExpression[],
+    starts: ts.BinaryExpression[],
+    byId: Map<string, unknown>,
+    text: (node: ts.Node) => string,
+  ): string | undefined {
+    if (!starts.some((start) => isLiteralId(start.right)))
+      return "no `<runtime>.s = <literal>` start outside the module factories";
+    if (starts.length > 1)
+      return `more than one \`.s =\` start outside the module factories: ${starts.map(text).join(", ")}`;
+    const start = starts[0] as ts.BinaryExpression;
+    const binding =
+      runtimes.length === 1 ? runtimeBinding(runtimes[0] as ts.CallExpression) : undefined;
+    if (!binding)
+      return `no single name bound to require("…webpack-runtime.js") outside the module factories (${runtimes.length} loads of the runtime)`;
+    const name = binding.name.text;
+    const scope = scopeOf(binding.parent, name);
+    const isRuntime = (node: ts.Node) =>
+      isName(node, name) && scope !== undefined && !shadowed(node, scope, name, binding);
+    const object = (start.left as ts.PropertyAccessExpression | ts.ElementAccessExpression)
+      .expression;
+    if (!isRuntime(object)) return `the start ${text(start)} is not on the runtime name ${name}`;
+    let value: ts.Node = start;
+    while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+    const call = value.parent;
+    if (
+      !ts.isCallExpression(call) ||
+      call.arguments.length !== 1 ||
+      call.arguments[0] !== value ||
+      !isRuntime(call.expression)
+    )
+      return `the start ${text(start)} is not the only argument of a call of the runtime ${name}`;
+    if (!this.liveIn(call, source))
+      return `the start ${text(start)} is in code the bootstrap does not reach`;
+    const id = (start.right as ts.NumericLiteral | ts.StringLiteral).text;
+    if (!byId.has(id)) return `start ${id} names no module factory of its files`;
+    return undefined;
   }
 
   /** A marker counts: its module runs, and the code that holds it is reached. */
@@ -939,8 +1042,12 @@ export function checkOutputs(input: CheckInput): CheckResult {
     });
     // Rule 2: at least one marker in executable code the entrypoint reaches, in the entrypoint or
     // the files it loads. Rules 3 and 4 read every marker of those files, reached or not.
-    const { running, problem } = reach.running(output);
+    const { running, problem, duplicates } = reach.running(output);
     if (problem) reasons.push(`entry_root_unknown: ${member.output} (${problem})`);
+    for (const duplicate of duplicates)
+      reasons.push(
+        `module_id_duplicate: ${member.output} (${duplicate.id} in ${duplicate.files.map(rel).join(", ")})`,
+      );
     let found = 0;
     const unreached: string[] = [];
     for (const file of output.files) {

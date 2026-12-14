@@ -61,6 +61,10 @@ interface RouteShape {
   chunkCall?: string;
   /** More module factories in the entry file, after the route's own. */
   modules?: string;
+  /** More bootstrap statements, before `module.exports=`. */
+  bootstrap?: string;
+  /** The bootstrap's last callback, `()=>t(t.s=<start>)` by default. */
+  exports?: string;
 }
 
 function route(id: number, body: string, shape: RouteShape = {}): string {
@@ -69,7 +73,8 @@ function route(id: number, body: string, shape: RouteShape = {}): string {
     `"use strict";(()=>{var e={};e.id=${id},e.ids=[${id}],`,
     `e.modules={${id}0:(e,t,r)=>{r.r(t),r.d(t,{GET:()=>o});${body}}${modules}};`,
     `var t=require("../../../../webpack-runtime.js");${shape.chunkCall ?? "t.C(e)"};`,
-    `module.exports=t.X(0,[300],()=>t(t.s=${shape.start ?? `${id}0`}))})();`,
+    shape.bootstrap ?? "",
+    `module.exports=t.X(0,[300],${shape.exports ?? `()=>t(t.s=${shape.start ?? `${id}0`})`})})();`,
   ].join("");
 }
 
@@ -78,6 +83,55 @@ const PARSE_BUILD = (read: string) =>
   `function s(){let e=${PARSE}(${read})?.[1]??"";return/^[0-9a-f]{40}$/.test(e)?e:void 0}`;
 const RUN = `let o=async()=>${CALL},build:s()}),new Response)`;
 const RUN_BARE = `let o=async()=>${CALL}}),new Response)`;
+const CRON_BARE = `var n=r(200);${RUN_BARE}`;
+/** The cron module that loads module 220 and reads its marker for the build value. */
+const THROUGH_MODULE = [
+  `var n=r(200),g=r(220);function s(t=g.M){let e=${PARSE}(t)?.[1]??"";`,
+  `return/^[0-9a-f]{40}$/.test(e)?e:void 0}`,
+  `let o=async()=>${CALL},build:s()}),new Response)`,
+].join("");
+
+/**
+ * S2 (rework 6): bootstrap starts other than the one `<runtime>.s = <literal>` the bootstrap runs.
+ * The marker is in module 220 of chunk 310 (markerChunk), which no code loads; each name is the
+ * review's.
+ */
+export const startShapes = {
+  /** Y8: a second `t.s=220` inside a bootstrap function nothing references. */
+  Y8: () => route(1, CRON_BARE, { bootstrap: "function zz(){t.s=220}" }),
+  /** Y9: `.s=220` on another object of the bootstrap, beside the real start. */
+  Y9: () => route(1, CRON_BARE, { bootstrap: "var q={};q.s=220;" }),
+  /** Y9b: the only `.s` start on another object; the runtime starts module 10 without `.s`. */
+  Y9b: () => route(1, CRON_BARE, { bootstrap: "var q={};q.s=220;", exports: "()=>t(10)" }),
+  /** Y10: a second `t.s=220` on the runtime object, not given to the runtime call. */
+  Y10: () => route(1, CRON_BARE, { exports: "()=>(t.s=220,t(t.s=10))" }),
+  /** Y11: the only start in a function nothing references. */
+  Y11: () =>
+    route(1, CRON_BARE, {
+      bootstrap: "function zz(){return t(t.s=220)}",
+      exports: "()=>t(10)",
+    }),
+};
+
+/**
+ * Class B (rework 6): a function inside an object or array literal that is a variable's value runs
+ * only when that variable is read. Each name is the review's.
+ */
+export const heldShapes = {
+  /** Y4: r(220) inside a method of an object literal held by a variable nothing reads. */
+  Y4: () => route(1, `var n=r(200);let q={m(){return r(220)}};${RUN_BARE}`),
+  /** Y4b: r(220) inside an arrow in an object literal held by a variable nothing reads. */
+  Y4b: () => route(1, `var n=r(200);let q={m:()=>r(220)};${RUN_BARE}`),
+  /** Y4c: r(220) inside an arrow in an array held by a variable nothing reads. */
+  Y4c: () => route(1, `var n=r(200);let q=[()=>r(220)];${RUN_BARE}`),
+  /** M7: the marker inside a method of an object literal held by a variable nothing reads. */
+  M7: (value: string) => route(1, `var n=r(200);let q={m(){return ${marker(value)}}};${RUN_BARE}`),
+  /** The same object literal, read by the handler's build value: its method runs. */
+  heldRead: () =>
+    route(1, `var n=r(200);let q={m(){return r(220)}};${PARSE_BUILD("q.m().M")}${RUN}`),
+  /** Y15: an empty factory 220 in the entry file beside the marker one in chunk 310; r(220) called. */
+  Y15: () => route(1, THROUGH_MODULE, { modules: "220:(e,t,r)=>{}" }),
+};
 
 /**
  * S2 (review 052): cron entries for the rule-2 load shapes. The marker is in module 220 of chunk
@@ -176,15 +230,7 @@ export const routes = {
       ].join(""),
     ),
   /** The marker in its own module (220 in chunk 310), loaded with require and read by s. */
-  cronThroughModule: () =>
-    route(
-      1,
-      [
-        `var n=r(200),g=r(220);function s(t=g.M){let e=${PARSE}(t)?.[1]??"";`,
-        `return/^[0-9a-f]{40}$/.test(e)?e:void 0}`,
-        `let o=async()=>${CALL},build:s()}),new Response)`,
-      ].join(""),
-    ),
+  cronThroughModule: () => route(1, THROUGH_MODULE),
   health: (value: string) =>
     route(2, `let o=async()=>Response.json({status:"ok",build:${PARSE}(${marker(value)})?.[1]})`),
   /** Loads the destinations' chunk, calls nothing: a definition is not a discovery. */

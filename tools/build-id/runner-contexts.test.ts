@@ -84,6 +84,10 @@ describe("runner-context list (AC-8)", { timeout: 120_000 }, () => {
 
   it("wires every claim path of every member to the generated value or sets it aside with a reason", () => {
     const { list } = real;
+    // The delivery report quotes this line: members, wiring rows and failures on the real tree.
+    console.info(
+      `runner-context list: ${list.members.length} members, ${list.wiring.length} wiring rows, ${list.failures.length} failures`,
+    );
     expect(list.failures).toEqual([]);
     for (const row of list.wiring) {
       expect(["connected", "set aside"]).toContain(row.result);
@@ -367,6 +371,106 @@ export async function GET() { await helper(undefined as never); return new Respo
       // Not "set aside" for zero references: the unresolved use may reach the helper.
       const row = providerRow(analysis);
       expect(row?.result).toBe("unconnected");
+      expect(failures).toContain(`unconnected claim path ${row?.site}`);
+    });
+
+  // S1 (rework 6): the other ways to reach a require function. Each shape puts a real call of
+  // evaluateAuxiliaryProvider in the cron route (or in a middle module the route loads); the result
+  // is an explicit failure at the file and line of the use, with "any module" as its target, so the
+  // helper's claim path is unconnected. The names are the review's.
+  const EVAL = `"@recalino/core/eval"`;
+  const loadThen = (loader: string) =>
+    `export async function POST() { await ${loader}.evaluateAuxiliaryProvider(undefined as never); return new Response(); }\n`;
+  const requireShapes: Array<[string, string, Record<string, string>, string]> = [
+    [
+      "63 const q = require; q(...)",
+      `\nexport async function POST() { const q = require; await q(${EVAL}).evaluateAuxiliaryProvider(undefined as never); return new Response(); }\n`,
+      {},
+      USE,
+    ],
+    ["64 (0, require)(...)", `\n${loadThen(`(0, require)(${EVAL})`)}`, {}, USE],
+    ["65 require.call(null, ...)", `\n${loadThen(`require.call(null, ${EVAL})`)}`, {}, USE],
+    ["66 module.require(...)", `\n${loadThen(`module.require(${EVAL})`)}`, {}, USE],
+    [
+      "77 process.getBuiltinModule('module').createRequire(...)",
+      `\n${loadThen(`process.getBuiltinModule("module").createRequire(import.meta.url)(${EVAL})`)}`,
+      {},
+      USE,
+    ],
+    [
+      "79 createRequire re-exported through a module of the source",
+      `import { createRequire } from "${FROM_CRON(MID)}";\n${loadThen(`createRequire(import.meta.url)(${EVAL})`)}`,
+      { [MID]: `export { createRequire } from "node:module";\n` },
+      `${MID}:1`,
+    ],
+    [
+      "80 require('node:module').createRequire(...)",
+      `\n${loadThen(`require("node:module").createRequire(import.meta.url)(${EVAL})`)}`,
+      {},
+      USE,
+    ],
+    [
+      "81 createRequire by destructuring the default import of node:module",
+      `import nm from "node:module";\nexport async function POST() { const { createRequire } = nm; await createRequire(import.meta.url)(${EVAL}).evaluateAuxiliaryProvider(undefined as never); return new Response(); }\n`,
+      {},
+      USE,
+    ],
+    [
+      "82 const cr = createRequire; cr(...)",
+      `import { createRequire } from "node:module";\nexport async function POST() { const cr = createRequire; await cr(import.meta.url)(${EVAL}).evaluateAuxiliaryProvider(undefined as never); return new Response(); }\n`,
+      {},
+      USE,
+    ],
+    ["83 globalThis.require(...)", `\n${loadThen(`globalThis.require(${EVAL})`)}`, {}, USE],
+    [
+      "84 createRequire from an awaited import of node:module",
+      `\nexport async function POST() { const { createRequire } = await import("node:module"); await createRequire(import.meta.url)(${EVAL}).evaluateAuxiliaryProvider(undefined as never); return new Response(); }\n`,
+      {},
+      USE,
+    ],
+    ['85 eval("require")(...)', `\n${loadThen(`eval("require")(${EVAL})`)}`, {}, USE],
+    [
+      "89 a createRequire result loads the source through a path with a node_modules segment",
+      `import { createRequire } from "node:module";\n${loadThen(`createRequire(import.meta.url)("pdfjs-dist/../../node_modules/@recalino/core/src/eval/index.ts")`)}`,
+      {},
+      USE,
+    ],
+    [
+      '92 ["@recalino/core/eval"].map(require)',
+      `\n${loadThen(`[${EVAL}].map(require)[0]`)}`,
+      {},
+      USE,
+    ],
+    [
+      "93 const o = { require }; o.require(...)",
+      `\nexport async function POST() { const o = { require }; await o.require(${EVAL}).evaluateAuxiliaryProvider(undefined as never); return new Response(); }\n`,
+      {},
+      USE,
+    ],
+    ["94 require.main.require(...)", `\n${loadThen(`require.main.require(${EVAL})`)}`, {}, USE],
+    [
+      "the Function constructor",
+      `\n${loadThen(`new Function("return require")()(${EVAL})`)}`,
+      {},
+      USE,
+    ],
+    [
+      "__non_webpack_require__ called with a source path",
+      `\n${loadThen(`__non_webpack_require__(${EVAL})`)}`,
+      {},
+      USE,
+    ],
+  ];
+  for (const [name, extra, files, where] of requireShapes)
+    it(`S1 rework 6: fails explicitly, with the file and line of the use, for any module: ${name}`, () => {
+      const analysis = withCron(extra, files);
+      const failures = analysis.list.failures.join("\n");
+      expect(failures).toContain(`${where}: `);
+      // The use may load any module: the helper's path is not set aside for zero references.
+      const row = providerRow(analysis);
+      expect(row?.result).toBe("unconnected");
+      expect(row?.reason).toContain("may be reached through");
+      expect(row?.reason).toContain(where);
       expect(failures).toContain(`unconnected claim path ${row?.site}`);
     });
 

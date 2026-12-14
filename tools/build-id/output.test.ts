@@ -15,6 +15,7 @@ import {
   CRON,
   fixtureList,
   HEALTH,
+  heldShapes,
   loadShapes,
   makeRoot,
   markerChunk,
@@ -22,6 +23,7 @@ import {
   OTHER_SHA,
   routes,
   SHA,
+  startShapes,
   writeOutput,
 } from "./test/fixture.ts";
 
@@ -215,6 +217,116 @@ describe("checker rules on the build output (AC-9)", { timeout: 120_000 }, () =>
       const result = check({ ...good(), [CRON]: cron });
       expect(result.ok).toBe(false);
       expect(result.reasons).toContain(`entry_root_unknown: ${CRON} (${detail})`);
+    }
+  });
+
+  // S2 (rework 6): the start counts only as the one `.s = <literal>` outside the factories, on the
+  // name bound to require("…webpack-runtime.js"), as the only argument of a call of that name, in
+  // code the bootstrap reaches. Anything else is entry_root_unknown, and nothing is taken to run.
+  const starts: Array<[string, () => string, string]> = [
+    [
+      "Y8 a second <runtime>.s=220 in a bootstrap function nothing references",
+      startShapes.Y8,
+      "more than one `.s =` start outside the module factories: t.s=220, t.s=10",
+    ],
+    [
+      "Y9 .s=220 on another object of the bootstrap, beside the real start",
+      startShapes.Y9,
+      "more than one `.s =` start outside the module factories: q.s=220, t.s=10",
+    ],
+    [
+      "Y9b the only .s start on another object, the runtime starting module 10 without .s",
+      startShapes.Y9b,
+      "the start q.s=220 is not on the runtime name t",
+    ],
+    [
+      "Y10 a second .s=220 on the runtime object, not given to the runtime call",
+      startShapes.Y10,
+      "more than one `.s =` start outside the module factories: t.s=220, t.s=10",
+    ],
+    [
+      "Y11 the only start in a function nothing references",
+      startShapes.Y11,
+      "the start t.s=220 is in code the bootstrap does not reach",
+    ],
+  ];
+  for (const [name, cron, detail] of starts)
+    it(`(b) S2 rework 6 ${name}: fails with entry_root_unknown for that output`, () => {
+      for (const value of [SHA, PLACEHOLDER]) {
+        const result = check(
+          { ...good(value), [CRON]: cron() },
+          { value, chunk310: markerChunk(value) },
+        );
+        expect(result.ok).toBe(false);
+        expect(result.reasons).toContain(`entry_root_unknown: ${CRON} (${detail})`);
+        // Nothing is taken to run: module 220's marker does not count.
+        expect(result.markerOccurrences).toBe(1);
+      }
+    });
+
+  it("(b) S2 rework 6: a start that is not the only argument of a runtime call fails", () => {
+    const result = check({
+      ...good(),
+      [CRON]: routes.cron(SHA).replace("()=>t(t.s=10)", "()=>(t.s=10,t(10))"),
+    });
+    expect(result.reasons).toContain(
+      `entry_root_unknown: ${CRON} (the start t.s=10 is not the only argument of a call of the runtime t)`,
+    );
+  });
+
+  // Class B (rework 6): a function in an object or array literal that is a variable's value runs
+  // only when that variable is read in code that runs.
+  for (const [name, cron] of [
+    ["Y4 r(220) in a method of an object literal held by a variable nothing reads", heldShapes.Y4],
+    [
+      "Y4b r(220) in an arrow of an object literal held by a variable nothing reads",
+      heldShapes.Y4b,
+    ],
+    ["Y4c r(220) in an arrow of an array held by a variable nothing reads", heldShapes.Y4c],
+  ] as const)
+    it(`(b) class B ${name}: the marker module does not run`, () => {
+      for (const value of [SHA, PLACEHOLDER]) {
+        const result = check(
+          { ...good(value), [CRON]: cron() },
+          { value, chunk310: markerChunk(value) },
+        );
+        expect(result.ok).toBe(false);
+        expect(result.reasons).toEqual([
+          `marker_unreachable: ${CRON} (no marker in code reached from ${CRON_FILE}; not reached: server/chunks/310.js:1)`,
+        ]);
+      }
+    });
+
+  it("(b) class B M7: fails a marker in a method of an object literal held by a variable nothing reads", () => {
+    for (const value of [SHA, PLACEHOLDER]) {
+      const result = check({ ...good(value), [CRON]: heldShapes.M7(value) }, { value });
+      expect(result.reasons).toEqual([
+        `marker_unreachable: ${CRON} (no marker in code reached from ${CRON_FILE}; not reached: ${CRON_FILE}:1)`,
+      ]);
+    }
+  });
+
+  it("(b) class B: counts the same object literal once the handler reads its variable", () => {
+    for (const value of [SHA, PLACEHOLDER]) {
+      const result = check(
+        { ...good(value), [CRON]: heldShapes.heldRead() },
+        { value, chunk310: markerChunk(value) },
+      );
+      expect(result.reasons).toEqual([]);
+      expect(result.markerOccurrences).toBe(2);
+    }
+  });
+
+  it("(b) class B Y15: fails two factories with one module id in the files of one output", () => {
+    for (const value of [SHA, PLACEHOLDER]) {
+      const result = check(
+        { ...good(value), [CRON]: heldShapes.Y15() },
+        { value, chunk310: markerChunk(value) },
+      );
+      expect(result.ok).toBe(false);
+      expect(result.reasons).toContain(
+        `module_id_duplicate: ${CRON} (220 in ${CRON_FILE}, server/chunks/310.js)`,
+      );
     }
   });
 
