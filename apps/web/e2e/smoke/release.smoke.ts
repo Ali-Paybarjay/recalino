@@ -69,7 +69,10 @@ for (const path of [
 test("health route and static assets load", async ({ request }) => {
   const health = await request.get("/api/health");
   expect(health.status()).toBe(200);
-  expect(await health.json()).toEqual({ status: "ok" });
+  expect(await health.json()).toEqual({
+    status: "ok",
+    build: expect.stringMatching(/^[0-9a-f]{40}$/),
+  });
   for (const path of [
     "/manifest.webmanifest",
     "/sw.js",

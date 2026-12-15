@@ -10,6 +10,7 @@ import {
   type SchemaGuard,
 } from "@recalino/core/plt";
 import { assertSystemCaller, type Handler } from "./api";
+import { BUILD_ID_MARKER, buildIdValue } from "./build-id.generated";
 import { EXPECTED_SCHEMA_VERSION } from "./schema-version.generated";
 
 export interface HealthDeps {
@@ -29,15 +30,20 @@ const defaultDeps: HealthDeps = {
 };
 
 /**
- * GET /api/health. Without parameters a public liveness answer that touches nothing. With
- * `?deep=1` (OPS-02, OPS-05) a readiness check for the operator's monitor, behind the cron bearer
- * token: 503 when the database cannot be reached or lacks a migration this code needs.
+ * GET /api/health. Without parameters a public liveness answer that touches nothing; it shows the
+ * build identifier constant (P12-13: a full commit SHA, or "none" in a local or CI build) and is
+ * never cached, so a probe reads the deployment that answers. With `?deep=1` (OPS-02, OPS-05) a
+ * readiness check for the operator's monitor, behind the cron bearer token: 503 when the database
+ * cannot be reached or lacks a migration this code needs.
  */
 export function healthHandler(overrides: Partial<HealthDeps> = {}): Handler {
   const deps: HealthDeps = { ...defaultDeps, ...overrides };
   return async (args) => {
     if (new URL(args.request.url).searchParams.get("deep") !== "1")
-      return { body: { status: "ok" } };
+      return {
+        body: { status: "ok", build: buildIdValue(BUILD_ID_MARKER) },
+        headers: { "cache-control": "no-store" },
+      };
     assertSystemCaller(args.request, deps.cronSecret());
     let db: Database;
     try {
