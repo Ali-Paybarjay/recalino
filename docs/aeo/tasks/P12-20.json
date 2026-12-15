@@ -1,0 +1,90 @@
+{
+  "schema_version": "1",
+  "id": "P12-20",
+  "title": "مسیرهای include بسته‌های بومی در next.config: پیروی از جای واقعی پوشهٔ .pnpm، نه مسیر ثابت ریشهٔ مخزن",
+  "goal": "نُه الگوی فهرست nativeProcessingResources در apps/web/next.config.ts با رشتهٔ ثابت ../../node_modules/.pnpm/ آغاز می‌شوند. در دو نصب سکو در 2026-12-14 پوشهٔ .pnpm زیر apps/web/node_modules بود، نه در ریشهٔ مخزن. در آن چیدمان هر نُه الگو هیچ فایلی نمی‌یابند، فایل worker کتابخانهٔ PDF در trace هیچ تابعی نمی‌آید و adapter با خطای native_adapter_expected_outputs_missing جلوی build را می‌گیرد. این Task آن نُه الگو را از جای واقعی بسته‌های نصب‌شده به دست می‌آورد تا در هر دو چیدمان فایل بیابند. در چیدمان ریشه فهرست بایت‌به‌بایت همان می‌ماند و آنچه با تابع‌ها می‌رود عوض نمی‌شود.",
+  "mode": "brownfield",
+  "task_type": "bugfix",
+  "risk_level": "medium",
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "دامنه: فقط دو فایل عوض می‌شود: apps/web/next.config.ts (تغییر) و apps/web/src/next-config-native-paths.test.ts (فایل تازه). هیچ فایل دیگری عوض، افزوده یا برداشته نمی‌شود. به نام: apps/web/src/next-config.test.ts بایت‌به‌بایت همان می‌ماند، چون قفل TestPlan این Task و نیز قفل TestPlan کارت P12-13 است. فایل‌های package.json، pnpm-lock.yaml، pnpm-workspace.yaml، .npmrc، apps/web/tools/** و .github/** دست نمی‌خورند."
+    },
+    {
+      "id": "AC-2",
+      "statement": "چیدمان ریشه بی‌تغییر: وقتی پوشهٔ .pnpm در ریشهٔ مخزن است (node_modules/.pnpm)، outputFileTracingIncludes همان هفت کلید base را دارد و فهرست هر کلید همان شانزده رشتهٔ base است، با همان ترتیب و بایت‌به‌بایت. نُه رشتهٔ بسته‌ای با ../../node_modules/.pnpm/ آغاز می‌شوند."
+    },
+    {
+      "id": "AC-3",
+      "statement": "چیدمان دیگر: وقتی پوشهٔ .pnpm جای دیگری درون مخزن است (حالت دیده‌شده: apps/web/node_modules/.pnpm)، هر یک از آن نُه رشته با مسیر نسبی همان پوشه از apps/web آغاز می‌شود (در حالت دیده‌شده: node_modules/.pnpm/) و باقی رشته پس از آن پیشوند همان است که در base هست، با همان نشانه‌های glob. جداکنندهٔ مسیر همیشه / است. هفت رشتهٔ دیگر فهرست (دو فایل ./src/server و پنج مسیر ../../tools/voice/models) عوض نمی‌شوند."
+    },
+    {
+      "id": "AC-4",
+      "statement": "یافتن جای پوشه: جای پوشهٔ .pnpm هنگام بار شدن config از مسیر واقعی (با symlink بازشده) یک بستهٔ نصب‌شده از همین فهرست به دست می‌آید. از رشتهٔ ثابت، از متغیر محیط و از فایل‌های وضع مدیر بسته خوانده نمی‌شود. اگر آن بسته یافت نشود یا مسیر واقعی‌اش درون پوشه‌ای به نام .pnpm نباشد، بار شدن config با خطایی با نام ثابت native_package_store_unresolved می‌شکند. بازگشت بی‌صدا به مسیر ثابت ریشه نیست."
+    },
+    {
+      "id": "AC-5",
+      "statement": "آزمون روی دیسک واقعی (فایل تازه، مورد یک): config واقعی بار می‌شود. برای هر هفت کلید، هر الگویی که بخش node_modules/.pnpm/ دارد با glob از پوشهٔ apps/web سنجیده می‌شود و باید دست‌کم یک فایل موجود بدهد. شمار این الگوها در هر کلید نُه است. درخت فایل جعلی و فهرست تزریقی در کار نیست."
+    },
+    {
+      "id": "AC-6",
+      "statement": "آزمون با جای دیگر پوشه (همان فایل، مورد دو، سه و چهار): همان کدی که فهرست config را می‌دهد با جای پوشه به صورت پارامتر فراخوانده می‌شود؛ درخت فایل جعلی در کار نیست. مورد دو، با پوشه‌ای زیر apps/web/node_modules/.pnpm: نُه رشته با node_modules/.pnpm/ آغاز می‌شوند و هیچ رشته‌ای با ../../node_modules/.pnpm/ آغاز نمی‌شود. مورد سه، با پوشهٔ ریشه: خروجی دقیقاً برابر شانزده رشتهٔ base است که در خود آزمون عیناً نوشته شده‌اند. مورد چهار، با مسیری که بخش .pnpm ندارد: همان خطای AC-4."
+    },
+    {
+      "id": "AC-7",
+      "statement": "دست‌نخورده: SECURITY_HEADERS، تابع headers، serverExternalPackages، adapterPath و هر فیلد دیگر config همان می‌ماند. export پیش‌فرض و export نام‌دار SECURITY_HEADERS می‌مانند. همهٔ آزمون‌های فایل قفل apps/web/src/next-config.test.ts سبز می‌مانند."
+    },
+    {
+      "id": "AC-8",
+      "statement": "وارسی‌ها: فرمان‌های pnpm lint، pnpm typecheck، pnpm check:boundaries و pnpm test:unit بر head سبز است."
+    },
+    {
+      "id": "AC-9",
+      "statement": "بیرون از Job: Job هیچ فراخوانی به سکو یا پایگاه داده نمی‌کند، چیزی deploy نمی‌کند، next build اجرا نمی‌کند و چیدمان نصب worktree را عوض نمی‌کند. شاهد چیدمان دیگر بیرون از Job است: (۱) اجرای زنجیرهٔ کامل build در هر دو چیدمان بر head این Task، به دست بازبین AEO بر رونوشت خودش؛ (۲) آزمون Preview بعدی روی سکو."
+    },
+    {
+      "id": "AC-10",
+      "statement": "گزارش تحویل این‌ها را می‌گوید: خروجی git diff --stat؛ نام و امضای کدی که با پارامتر فراخوانده می‌شود؛ بسته‌ای که جای پوشه از آن به دست می‌آید؛ و هر انحراف به نام. اگر Implementer برای سبز شدن وارسی‌ها تغییر فایل دیگری لازم دید، آن را نمی‌دهد و با وضع blocked برمی‌گردد."
+    },
+    {
+      "id": "AC-11",
+      "statement": "آنچه این Task نمی‌کند، به نام: یافتن چرایی جابه‌جایی پوشهٔ .pnpm روی سکو؛ ثابت کردن جای آن پوشه با pnpm-workspace.yaml، .npmrc یا Install Command سکو؛ تغییر بررسی adapter یا متن خطای آن (آن بررسی همچنان build را می‌شکند)؛ تغییر دو tracer؛ اجرای CI با چیدمان دیگر؛ و هر فایل کارت P12-13. عدد حد خرج در این کارت نیست؛ در دفتر حد خرج AEO ثبت است."
+    }
+  ],
+  "owns_paths": ["apps/web/next.config.ts", "apps/web/src/next-config-native-paths.test.ts"],
+  "depends_on": [],
+  "context_refs": [
+    "apps/web/src/next-config.test.ts",
+    "apps/web/tools/native-build-adapter.mjs",
+    "apps/web/tools/trace-native-dependencies.mjs",
+    "apps/web/tools/trace-voice-native.mjs",
+    "pnpm-workspace.yaml"
+  ],
+  "install_assets": [
+    {
+      "path": "apps/web/node_modules/ffmpeg-static/ffmpeg",
+      "min_bytes": 79826272,
+      "executable": true
+    }
+  ],
+  "test_plan_kind": "pass_to_pass",
+  "roles": {
+    "implementer": "implementer.backend",
+    "test_engineer": "test-engineer",
+    "reviewers": ["reviewer.code"]
+  },
+  "limits": {
+    "max_turns": 60,
+    "max_rework_rounds": 3
+  },
+  "assumptions": [
+    "این متن نامزد نسخهٔ یک بازبین AEO است (2026-12-14)، بر پایهٔ گزارش مالک از آزمون Preview نوبت چهار و پنج راه ج (هر دو ERROR با native_adapter_expected_outputs_missing، نوبت پنج بی build cache) و خط او برای یک Task جدا و کوچک روی apps/web/next.config.ts تا نُه مسیر در هر دو چیدمان برقرار بماند.",
+    "واقعیت‌ها، خواندهٔ بازبین AEO بر main برابر f75962f8ef82 و «تأییدنشده»: تنها کد غیرآزمونی که رشتهٔ node_modules/.pnpm دارد سطرهای 6 تا 16 apps/web/next.config.ts است. فهرست شانزده عضو دارد و برای هفت کلید به کار می‌رود. apps/web/src/next-config.test.ts فقط نام هفت کلید را ثابت می‌کند، نه مقدار فهرست را. adapter خروجی‌هایی را می‌شمارد که مسیر واقعی pdf.worker.mjs را در assets دارند و اگر شمار صفر باشد خطا می‌دهد (apps/web/tools/native-build-adapter.mjs، سطرهای 27 تا 61).",
+    "شاهد محلی بازبین AEO بر رونوشت head برابر 13c9561b8828 (پیش از این Task): در چیدمان زیر apps/web هر نُه الگو صفر فایل می‌دهند و build با همان خطا می‌شکند. با یک تغییر آزمایشی فقط در همین فایل، زنجیرهٔ build در هر دو چیدمان می‌گذرد. آن تغییر آزمایشی متن این Task نیست.",
+    "حد: CI این مخزن فقط چیدمان ریشه را نصب می‌کند. پس مورد یک آزمون تازه (AC-5) روی base هم سبز است؛ نگهبان است، نه آزمونی که نخست سرخ باشد. موردهای دو تا چهار (AC-6) روی base سرخ‌اند، چون آن کد هنوز پارامتر ندارد. شاهد چیدمان دیگر در AC-9 آمده است.",
+    "حد: چرایی جابه‌جایی پوشه روی سکو نشان داده نشده است. درستی این Task به آن چرایی بسته نیست.",
+    "سطح خطر: قاعدهٔ خطر AEO این دو مسیر را medium می‌شمارد (مسیر بی قاعده). به سیاست ادغام AEO در این سطح verify و یک بازبینی reviewer.code لازم است. قاعدهٔ معنایی sql-destructive روی متن diff اجرا می‌شود: واژه‌های drop، truncate و alter به صورت واژهٔ کامل در diff (کد، توضیح یا نام آزمون) نیاید، وگرنه سطح به high می‌رود.",
+    "مسیر apps/web/next.config.ts اکنون در write_paths.recalino سیاست AEO نیست؛ PR سیاست همراه این کارت همان یک مسیر را می‌افزاید. مسیر فایل آزمون زیر apps/web/src/** است و از پیش مجاز است. owns این کارت با owns کارت P12-13 هم‌پوشانی ندارد (قاعدهٔ R81، خواندهٔ بازبین AEO)."
+  ]
+}
