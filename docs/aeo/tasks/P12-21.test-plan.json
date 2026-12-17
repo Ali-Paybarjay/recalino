@@ -1,0 +1,44 @@
+{
+  "schema_version": "1",
+  "task_id": "P12-21",
+  "kind": "pass_to_pass",
+  "authored_by": {
+    "role": "L1"
+  },
+  "base_sha": "c68613de1d9a35fb69026ff95ef2383ac0525355",
+  "commit_sha": "c68613de1d9a35fb69026ff95ef2383ac0525355",
+  "command": {
+    "argv": ["pnpm", "test:unit"],
+    "timeout_seconds": 1200
+  },
+  "files": [
+    {
+      "path": "apps/web/src/server/health.test.ts",
+      "sha256": "aa4abeccba4cc8388c7a8d5def8c2f61465e929395b02914bc112592a04c49b7"
+    },
+    {
+      "path": "apps/web/src/server/route-coverage.test.ts",
+      "sha256": "418dc769be912b401ddc57a6bc0fca3e14b6c7515ba1d3420350f43b62ed6cf8"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TP-1",
+      "file": "apps/web/src/server/health.test.ts",
+      "name": "The unit suite is green on head, including the two locked files above, unchanged, and the new file apps/web/src/server/health-build.test.ts that the Implementer adds. TP-1 covers the unit command only",
+      "maps_to_criteria": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-4",
+        "AC-5",
+        "AC-6",
+        "AC-7",
+        "AC-8",
+        "AC-9",
+        "AC-10",
+        "AC-11"
+      ]
+    }
+  ]
+}
