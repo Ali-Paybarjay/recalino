@@ -1,0 +1,100 @@
+{
+  "schema_version": "1",
+  "id": "P12-21",
+  "title": "نشانی همگانی شناسهٔ build: نشانی GET /api/health/build خروجی runnerBuild را هنگام هر درخواست می‌دهد",
+  "goal": "امروز runner شناسهٔ build را هنگام اجرا با runnerBuild() از متغیر VERCEL_GIT_COMMIT_SHA می‌خواند و با هر claim ثبت می‌کند (apps/web/src/server/jobs.ts). هیچ نشانی‌ای نیست که همین مقدار را پیش از نخستین claim نشان دهد. این Task یک نشانی همگانی و فقط‌خواندنی می‌افزاید: GET /api/health/build. پاسخ آن همان خروجی runnerBuild() است که درون handler و در هر درخواست فراخوانده می‌شود؛ یک منبع، بی گام build-time. مالک پیش از Promote همین نشانی را روی deployment هدف production با دست خودش می‌خواند و با SHA مورد انتظار مقایسه می‌کند. بدنهٔ /api/health و آزمون‌های آن دست نمی‌خورد.",
+  "mode": "brownfield",
+  "task_type": "feature",
+  "risk_level": "high",
+  "acceptance_criteria": [
+    {
+      "id": "AC-1",
+      "statement": "دامنه: فقط چهار فایل عوض می‌شود. سه فایل تازه: apps/web/src/app/api/health/build/route.ts، apps/web/src/server/health-build.ts و apps/web/src/server/health-build.test.ts. یک فایل موجود: apps/web/src/server/routes.ts، فقط با یک ردیف افزوده. هیچ فایل دیگری عوض، افزوده یا برداشته نمی‌شود. به نام: apps/web/src/server/health.ts، apps/web/src/app/api/health/route.ts، apps/web/src/server/health.test.ts، apps/web/src/server/jobs.ts، apps/web/src/server/api.ts، apps/web/src/proxy.ts، apps/web/src/proxy.auth.test.ts، apps/web/src/server/preview-mode.ts، apps/web/next.config.ts، apps/web/e2e/**، docs/** و هر package.json دست نمی‌خورند."
+    },
+    {
+      "id": "AC-2",
+      "statement": "ثبت route: در ROUTES یک ردیف تازه با کلید healthBuild می‌آید و مقدارش دقیقاً این است: { id: \"healthBuild\", path: \"/api/health/build\", access: \"public\" }. فیلد rateLimit، idempotency، errorRedirect و unauthenticatedRedirect ندارد. ردیف health و همهٔ ردیف‌های دیگر بایت‌به‌بایت همان می‌مانند."
+    },
+    {
+      "id": "AC-3",
+      "statement": "فایل route: apps/web/src/app/api/health/build/route.ts دو export دارد و نه بیشتر: dynamic با مقدار \"force-dynamic\"، و GET که حاصل defineRoute(ROUTES.healthBuild, …) با handler فایل apps/web/src/server/health-build.ts است. متد دیگری export نمی‌شود."
+    },
+    {
+      "id": "AC-4",
+      "statement": "پاسخ: GET /api/health/build با وضع 200 یک بدنهٔ JSON با دقیقاً یک کلید می‌دهد: build. مقدار build همان رشته‌ای است که runnerBuild() برمی‌گرداند؛ اگر runnerBuild() مقدار undefined داد، مقدار build برابر null است. کلید دیگری در بدنه نیست. handler تابع runnerBuild را از ./jobs وارد می‌کند و خودش process.env را نمی‌خواند، الگوی SHA را رونویسی نمی‌کند و مقدار را تغییر نمی‌دهد. handler به پایگاه داده، نشست و args.db دست نمی‌زند."
+    },
+    {
+      "id": "AC-5",
+      "statement": "زمان خواندن: runnerBuild() درون handler و در هر درخواست فراخوانده می‌شود. هنگام بار شدن ماژول، هنگام ایجاد handler یا هنگام فراخوانی defineRoute فراخوانده نمی‌شود، و مقدار آن در هیچ متغیر، ثابت یا cache نگه داشته نمی‌شود."
+    },
+    {
+      "id": "AC-6",
+      "statement": "آزمون‌ها (فایل تازه)، همه از راه defineRoute(ROUTES.healthBuild, …) و با مقدار متغیر محیط VERCEL_GIT_COMMIT_SHA که خود آزمون می‌گذارد و پس از هر مورد برمی‌دارد: (۱) با یک SHA چهل‌نویسه‌ای معتبر، وضع 200 و بدنه با toEqual دقیقاً { build: همان SHA } است و با runnerBuild() در همان لحظه برابر است؛ (۲) روی یک نمونهٔ route، مقدار متغیر میان دو درخواست عوض می‌شود و پاسخ دوم مقدار تازه را دارد؛ (۳) برای مقدار نبوده، رشتهٔ خالی، رشتهٔ سی‌ونه‌نویسه‌ای و رشتهٔ چهل‌نویسه‌ای با حرف بزرگ، وضع 200 و بدنه دقیقاً { build: null } است؛ (۴) تابع database در آزمون خطا می‌اندازد اگر خوانده شود، و خوانده نمی‌شود؛ (۵) ردیف ROUTES.healthBuild با toEqual دقیقاً برابر مقدار AC-2 است."
+    },
+    {
+      "id": "AC-7",
+      "statement": "نشانی /api/health بی‌تغییر: بدنهٔ عمومی آن همان { status: \"ok\" } می‌ماند و فیلد build نمی‌گیرد. دو فایل قفل TestPlan، apps/web/src/server/health.test.ts و apps/web/src/server/route-coverage.test.ts، بایت‌به‌بایت همان می‌مانند و سبزند."
+    },
+    {
+      "id": "AC-8",
+      "statement": "وارسی‌ها: فرمان‌های pnpm lint، pnpm typecheck، pnpm check:boundaries و pnpm test:unit بر head سبز است."
+    },
+    {
+      "id": "AC-9",
+      "statement": "بیرون از Job: Job هیچ فراخوانی به سکو یا پایگاه داده نمی‌کند، چیزی deploy نمی‌کند و next build اجرا نمی‌کند. خواندن این نشانی روی یک deployment واقعی بیرون از Job و به دست مالک است."
+    },
+    {
+      "id": "AC-10",
+      "statement": "گزارش تحویل این‌ها را می‌گوید: خروجی git diff --stat؛ نام export فایل handler؛ و هر انحراف به نام. اگر Implementer برای سبز شدن وارسی‌ها تغییر فایل دیگری لازم دید، آن را نمی‌دهد و با وضع blocked برمی‌گردد."
+    },
+    {
+      "id": "AC-11",
+      "statement": "آنچه این Task نمی‌کند، به نام: تغییر بدنهٔ /api/health؛ تغییر runnerBuild یا جابه‌جایی آن به ماژول دیگر؛ گذر ویژه در apps/web/src/proxy.ts؛ rate limit برای نشانی تازه؛ ردیف تازه در docs/API_CONTRACTS.md؛ تغییر runbook یا آزمون‌های smoke؛ گام CI برای خواندن نشانی؛ و هر فایل کارت P12-13 یا P12-20. عدد حد خرج در این کارت نیست؛ در دفتر حد خرج AEO ثبت است."
+    }
+  ],
+  "owns_paths": [
+    "apps/web/src/app/api/health/build/route.ts",
+    "apps/web/src/server/health-build.ts",
+    "apps/web/src/server/health-build.test.ts",
+    "apps/web/src/server/routes.ts"
+  ],
+  "depends_on": [],
+  "context_refs": [
+    "apps/web/src/server/jobs.ts",
+    "apps/web/src/server/health.ts",
+    "apps/web/src/app/api/health/route.ts",
+    "apps/web/src/server/health.test.ts",
+    "apps/web/src/server/api.ts",
+    "apps/web/src/server/route-coverage.test.ts",
+    "apps/web/src/proxy.ts",
+    "apps/web/src/server/preview-mode.ts"
+  ],
+  "install_assets": [
+    {
+      "path": "apps/web/node_modules/ffmpeg-static/ffmpeg",
+      "min_bytes": 79826272,
+      "executable": true
+    }
+  ],
+  "test_plan_kind": "pass_to_pass",
+  "roles": {
+    "implementer": "implementer.backend",
+    "test_engineer": "test-engineer",
+    "reviewers": ["reviewer.code", "reviewer.security"]
+  },
+  "limits": {
+    "max_turns": 60,
+    "max_rework_rounds": 1
+  },
+  "assumptions": [
+    "این متن نامزد نسخهٔ یک بازبین AEO است (2026-12-17)، بر پایهٔ سه تصمیم مالک: کنار گذاشتن تحلیلگر tools/build-id و آمدن یک سنجش زمان اجرا به جای آن؛ پاسخ «۲۱۹ الف؛ ۲۲۰ الف» (سنجش با probe خود مالک بر deployment هدف production پیش از Promote؛ مقدار همان خروجی runnerBuild هنگام درخواست، یک منبع و بی گام build-time)؛ و پاسخ «۲۲۱ الف» با پنج شرط (نشانی تازه در فایل‌های تازه با همین چهار مسیر owns؛ خواندن هنگام درخواست و force-dynamic؛ بدنهٔ /api/health و آزمون‌هایش دست‌نخورده).",
+    "واقعیت‌ها، خواندهٔ بازبین AEO بر main برابر 6eaf6f931d5b و «تأییدنشده»: runnerBuild در apps/web/src/server/jobs.ts (سطر 107 تا 112) متغیر VERCEL_GIT_COMMIT_SHA را هنگام فراخوانی می‌خواند و فقط یک SHA چهل‌نویسه‌ای با حروف کوچک را برمی‌گرداند، وگرنه undefined. defineRoute برای route با access برابر public نشست نمی‌خواند و پایگاه داده را باز نمی‌کند. آزمون پوشش route هر فایل route.ts ثبت‌نشده در ROUTES و هر ردیف بی فایل را خطا می‌گیرد؛ route با access برابر public آزمون بین‌حسابی نمی‌خواهد.",
+    "گام تازه‌سازی نشست: apps/web/src/proxy.ts فقط نشانی دقیق /api/health را بی آن گام می‌گذراند. نشانی تازه مانند دیگر routeهای public (برای نمونه /auth/start) از آن گام می‌گذرد. آن گام دربارهٔ دسترسی تصمیمی نمی‌گیرد و سرآیند Cache-Control با مقدار private, no-store می‌گذارد. هر خطای آن گام یعنی نشانی پاسخ build نمی‌دهد و مقایسهٔ مالک شکست می‌خورد (fail-closed). برای همین proxy.ts در owns نیست.",
+    "حالت ui-preview: previewApiResponse و previewResponse به هر نشانی /api/ جز /api/health پاسخ 403 می‌دهند. پس در آن حالت نشانی تازه مقدار build نمی‌دهد. این Task برای آن حالت کدی نمی‌نویسد.",
+    "اندازهٔ تابع، شاهد محلی بازبین AEO بر رونوشت خودش با یک تغییر آزمایشی چهارفایلی (آن تغییر متن این Task نیست): چون handler از ./jobs وارد می‌کند، تابع نشانی تازه گراف runner را با خود می‌آورد. اندازهٔ سنجیده: حدود 165.5 مگابایت؛ برای مقایسه /api/health حدود 23.3 و /api/courses حدود 165.5 مگابایت است؛ حد وارسی اندازه 225 است. این هزینهٔ «یک منبع» است؛ جابه‌جایی runnerBuild به ماژول سبک فایل jobs.ts را عوض می‌کند و در این Task نیست.",
+    "حد: اینکه سکو متغیر VERCEL_GIT_COMMIT_SHA را هنگام اجرا به deploymentهای این پروژه می‌دهد، نشان داده نشده است. اگر ندهد، پاسخ { build: null } است و مقایسهٔ مالک شکست می‌خورد.",
+    "سطح خطر: مسیر apps/web/src/app/api/** در قاعدهٔ خطر AEO برای این مخزن high است (recalino-public-api). به سیاست ادغام AEO در این سطح verify، بازبینی reviewer.code، بازبینی reviewer.security و approve مالک بر PR کار لازم است.",
+    "قاعدهٔ R81: مسیرهای owns این کارت دقیق‌اند و wildcard ندارند. با رونوشت قاعدهٔ هم‌پوشانی کنترلر، این چهار مسیر با owns هیچ کارت ثبت‌شده در docs/aeo/tasks روی main هم‌پوشانی ندارند، از جمله P12-13 و P12-20 (خواندهٔ بازبین AEO؛ با خود کنترلر اجرا نشده است). به شرط مالک، پس از ادغام کارت و پیش از نخستین Job، نشست L1 فرمان aeo run --preflight را برای گام implement اجرا می‌کند؛ اگر زیر R81 رد شد، Job آغاز نمی‌شود. همهٔ این مسیرها زیر apps/web/src/** و از پیش در write_paths سیاست AEO هستند؛ PR سیاست لازم نیست.",
+    "مرز دورها: به خط مالک این Task دست‌بالا یک دور بازکاری می‌گیرد؛ نیاز به دور دوم یعنی توقف و بازگشت نزد مالک. این Task جلوی انتشار نمی‌ماند."
+  ]
+}
