@@ -1,19 +1,31 @@
-import { dirname, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NextConfig } from "next";
 
-const nativeProcessingResources = [
-  "../../node_modules/.pnpm/ffmpeg-static@*/node_modules/ffmpeg-static/ffmpeg",
+const appDirectory = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Native packages live in pnpm's virtual store. Installs have placed that `.pnpm` directory both at
+ * the repository root and under apps/web/node_modules, so the store patterns start from the store's
+ * real location, relative to apps/web, and never from a fixed root path.
+ */
+const nativeStorePatterns = [
+  "ffmpeg-static@*/node_modules/ffmpeg-static/ffmpeg",
   // Platform packages hold the real binary; traversing canvas's dependency symlink breaks function packaging.
-  "../../node_modules/.pnpm/@napi-rs+canvas-*@*/node_modules/@napi-rs/canvas-*/*.node",
+  "@napi-rs+canvas-*@*/node_modules/@napi-rs/canvas-*/*.node",
   // The PDF renderer resolves its installed resources from the package metadata at runtime.
-  "../../node_modules/.pnpm/pdfjs-dist@*/node_modules/pdfjs-dist/package.json",
-  "../../node_modules/.pnpm/pdfjs-dist@*/node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs",
-  "../../node_modules/.pnpm/pdfjs-dist@*/node_modules/pdfjs-dist/wasm/**",
-  "../../node_modules/.pnpm/pdfjs-dist@*/node_modules/pdfjs-dist/cmaps/**",
-  "../../node_modules/.pnpm/pdfjs-dist@*/node_modules/pdfjs-dist/standard_fonts/**",
-  "../../node_modules/.pnpm/sherpa-onnx-node@*/node_modules/sherpa-onnx-node/**",
-  "../../node_modules/.pnpm/sherpa-onnx-*@*/node_modules/sherpa-onnx-*/*",
+  "pdfjs-dist@*/node_modules/pdfjs-dist/package.json",
+  "pdfjs-dist@*/node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs",
+  "pdfjs-dist@*/node_modules/pdfjs-dist/wasm/**",
+  "pdfjs-dist@*/node_modules/pdfjs-dist/cmaps/**",
+  "pdfjs-dist@*/node_modules/pdfjs-dist/standard_fonts/**",
+  "sherpa-onnx-node@*/node_modules/sherpa-onnx-node/**",
+  "sherpa-onnx-*@*/node_modules/sherpa-onnx-*/*",
+];
+
+const nativeLocalResources = [
   "./src/server/voice-engine-worker.mjs",
   "./src/server/voice-engine-quality.mjs",
   "../../tools/voice/models/wespeaker_en_voxceleb_resnet34_LM.onnx",
@@ -22,6 +34,40 @@ const nativeProcessingResources = [
   "../../tools/voice/models/models.manifest.json",
   "../../tools/voice/models/ATTRIBUTION.md",
 ];
+
+/**
+ * Builds the native tracing list from a location inside pnpm's virtual store: the `.pnpm`
+ * directory itself or any path beneath it, such as an installed package's real path. The store
+ * patterns are prefixed with that directory relative to `appRoot`, always with `/` separators.
+ * A location without a `.pnpm` segment throws `native_package_store_unresolved`.
+ */
+export function nativeProcessingResourcesFor(
+  storeLocation: string,
+  appRoot: string = appDirectory,
+): string[] {
+  const absolute = resolve(storeLocation);
+  const segments = absolute.split(sep);
+  const storeIndex = segments.lastIndexOf(".pnpm");
+  if (storeIndex < 0) throw new Error("native_package_store_unresolved");
+  const storeDirectory = segments.slice(0, storeIndex + 1).join(sep) || sep;
+  const prefix = relative(appRoot, storeDirectory).split(sep).join("/");
+  return [...nativeStorePatterns.map((pattern) => `${prefix}/${pattern}`), ...nativeLocalResources];
+}
+
+/**
+ * The store location comes from the real (symlink-resolved) path of the installed PDF.js package
+ * metadata, the package whose worker the native build adapter looks for in function assets.
+ */
+export function resolveNativeStoreLocation(appRoot: string = appDirectory): string {
+  try {
+    const appRequire = createRequire(join(appRoot, "package.json"));
+    return realpathSync(appRequire.resolve("pdfjs-dist/package.json"));
+  } catch {
+    throw new Error("native_package_store_unresolved");
+  }
+}
+
+const nativeProcessingResources = nativeProcessingResourcesFor(resolveNativeStoreLocation());
 
 /**
  * SEC-03: baseline security headers on every response. No page may be framed (clickjacking), no
