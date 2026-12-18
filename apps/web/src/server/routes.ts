@@ -36,6 +36,7 @@ export const ROUTES = {
     rateLimit: "support",
   },
   health: { id: "health", path: "/api/health", access: "public" },
+  healthBuild: { id: "healthBuild", path: "/api/health/build", access: "public" },
   // M3: sign-in (FR-ACC-001, FR-ACC-002). Form posts and redirects, so errors go to a page.
   authStart: {
     id: "authStart",
