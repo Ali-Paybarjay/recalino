@@ -257,12 +257,12 @@ interface Subject {
   /** The speech run's own asset record (media.tts only), as requestTts writes it. */
   assetId: string | null;
 }
-async function costPolicy() {
+async function costPolicy(currency = "USD") {
   await configureCostPolicy(
     db,
     {
       version: "synthetic-cost-reconcile",
-      currency: "USD",
+      currency,
       killSwitch: false,
       limits: {
         session: 100000000,
@@ -556,6 +556,13 @@ async function expectClosedAtMaximum(
   expect(after.asset).toEqual(before.asset);
   return after;
 }
+/** AC-5: a second reconciliation after a positive close changes nothing. */
+async function secondRunChangesNothing(s: Subject) {
+  const after = await state(s);
+  const again = await reconcileJob();
+  expect(await closeUnownedHolds(again.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(0);
+  expect(await state(s)).toEqual(after);
+}
 
 // AC-16, AC-18 (7), P7: the seeded legacy shape on a speech run, with the job row ended and after a
 // real purge (FK). The seeding is the attempt's `uncertain`: today's only writer of uncertain closes
@@ -686,6 +693,7 @@ async function interruptedDispatch(name: string, kind: OwnerKind, lineOn: boolea
   expect(await observeHoldClosedRecord(db, attemptId, false)).toBe(false);
   // No second row and nothing else changed by the refusal.
   expect(await state(s)).toEqual(after);
+  await secondRunChangesNothing(s);
 }
 for (const [name, kind, lineOn] of [
   ["run cancelled", "proc.process", true],
@@ -700,8 +708,6 @@ for (const [name, kind, lineOn] of [
 // estimated amount up by it. The hold's date is an accepted backdate (time order only).
 async function datedClose(when: "earlier this month" | "last month") {
   const { s, flight } = await strandedAttempt("media.tts", "cancelled");
-  flight.open();
-  await flight.settled;
   const now = new Date();
   const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
   const created =
@@ -740,32 +746,54 @@ async function datedClose(when: "earlier this month" | "last month") {
   const afterSummary = await providerSessionCostSummary(db, s.sessionId, s.x.ctx.userId);
   expect(afterSummary.reservedMicros).toBe(beforeSummary.reservedMicros - MAXIMUM);
   expect(afterSummary.estimatedMicros).toBe(beforeSummary.estimatedMicros + MAXIMUM);
-  const { costs } = await state(s);
-  expect(costs).toHaveLength(1);
-  expect(costs[0]?.created_at.getTime()).toBe(created.getTime());
-  expect(costs[0]?.created_at.getUTCMonth()).toBe(created.getUTCMonth());
+  const after = await state(s);
+  expect(after.costs).toHaveLength(1);
+  expect(after.costs[0]?.created_at.getTime()).toBe(created.getTime());
+  expect(after.costs[0]?.created_at.getUTCMonth()).toBe(created.getUTCMonth());
+  // AC-5: a second run changes nothing; the late response, refused, adds no second row.
+  await secondRunChangesNothing(s);
+  flight.open();
+  expect(isJobLeaseLost(await flight.settled)).toBe(true);
+  expect(await state(s)).toEqual(after);
 }
 for (const when of ["earlier this month", "last month"] as const)
   it(`dates the close of a hold from ${when} as the hold`, () => datedClose(when));
 
-// AC-2, AC-18 (6), P6: a hold taken under an earlier currency setting (seeded) closes in its own
-// amount and currency, whatever the current setting.
+// AC-2, AC-18 (6), P6: a hold taken under an earlier currency (seeded: EUR) closes in its own
+// amount and currency after the stored setting changed (to GBP); the late response adds no row.
+// Clean-up only (finally): the EUR row is deleted through the local administrator connection and
+// hold and setting go back to USD, so no non-USD data outlives this test in the shared database.
 it("closes in the hold's own amount and currency after the currency setting changed", async () => {
-  const { s, flight } = await strandedAttempt("proc.voice_analysis", "cancelled");
-  flight.open();
-  await flight.settled;
+  const s = await subject("proc.voice_analysis");
+  const owner = await claim(s.ownerJobId);
+  const flight = inFlight(owner, s);
+  await flight.started();
+  await cancelRun(db, s.x.ctx, s.runId);
   const attempt = await onlyAttempt(s);
-  await db
-    .updateTable("quota.cost_hold")
-    .set({ currency: "EUR" })
-    .where("id", "=", attempt.hold_id)
-    .execute();
-  const before = await state(s);
-  const job = await reconcileJob();
-  expect(await closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(1);
-  const after = await expectClosedAtMaximum(s, before);
-  expect(after.costs[0]).toMatchObject({ currency: "EUR" });
-  expect(Number(after.costs[0]?.estimated_micros)).toBe(MAXIMUM);
+  const holdCurrency = (currency: string) =>
+    db.updateTable("quota.cost_hold").set({ currency }).where("id", "=", attempt.hold_id).execute();
+  const admin = createDatabase(LOCAL_ADMIN_DATABASE_URL, { maxConnections: 1 });
+  try {
+    await holdCurrency("EUR");
+    await costPolicy("GBP");
+    const before = await state(s);
+    const job = await reconcileJob();
+    expect(await closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(1);
+    const after = await expectClosedAtMaximum(s, before);
+    expect(after.costs[0]).toMatchObject({ currency: "EUR" });
+    expect(Number(after.costs[0]?.estimated_micros)).toBe(MAXIMUM);
+    await secondRunChangesNothing(s);
+    flight.open();
+    expect(isJobLeaseLost(await flight.settled)).toBe(true);
+    expect(await state(s)).toEqual(after);
+  } finally {
+    flight.open();
+    await flight.settled;
+    await admin.deleteFrom("quota.provider_cost").where("attempt_id", "=", attempt.id).execute();
+    await holdCurrency("USD");
+    await costPolicy();
+    await admin.destroy();
+  }
 });
 
 // AC-12, AC-18 (8), N1: the same closable data with the switch off: no close, no row, no line.
@@ -786,6 +814,7 @@ it("closes nothing with the switch off, and the same data with it on", async () 
   const job = await reconcileJob();
   expect(await closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(1);
   await expectClosedAtMaximum(s, before);
+  await secondRunChangesNothing(s);
 });
 
 // AC-1, AC-7, AC-18 (9), AC-29 (3), N2 and T3: a reconciliation job whose lease ran out closes
@@ -900,6 +929,7 @@ it("leaves the eval lesson review hold open while a proc hold of the same shape 
   const job = await reconcileJob();
   expect(await closeUnownedHolds(job.ctx, { env: ON, userId: proc.s.x.ctx.userId })).toBe(1);
   await expectClosedAtMaximum(proc.s, procBefore);
+  await secondRunChangesNothing(proc.s);
   expect(await state(evalRun.s)).toEqual(evalBefore);
   expect(evalBefore.holds.every((hold) => hold.closed_at === null)).toBe(true);
 });
@@ -1033,6 +1063,7 @@ async function afterRunClose(kind: OwnerKind) {
   expect(next.afterClose).not.toHaveBeenCalled();
   expect(next.afterAuxiliaryClose).not.toHaveBeenCalled();
   expect((await learnerNotifications(db, s.x.ctx)).items).toHaveLength(notices);
+  await secondRunChangesNothing(s);
 }
 for (const kind of ["proc.process", "media.tts"] as const)
   it(`closes the hold of a ${kind} run after its run close, without any hook`, () =>
@@ -1101,6 +1132,7 @@ it("writes one row and one close for two concurrent reconciliations", async () =
   ]);
   expect(counts[0] + counts[1]).toBe(1);
   await expectClosedAtMaximum(s, before);
+  await secondRunChangesNothing(s);
 });
 
 // AC-3, AC-18 (14), S1: the record is recognised only from all three parts of the same attempt: an
