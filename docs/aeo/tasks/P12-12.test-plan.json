@@ -1,0 +1,144 @@
+{
+  "schema_version": "1",
+  "task_id": "P12-12",
+  "kind": "pass_to_pass",
+  "base_sha": "05646090493be921e936cd76f92011bf48cbb705",
+  "authored_by": {
+    "role": "L1"
+  },
+  "commit_sha": "05646090493be921e936cd76f92011bf48cbb705",
+  "command": {
+    "argv": ["pnpm", "test:unit"],
+    "timeout_seconds": 1200
+  },
+  "files": [
+    {
+      "path": "apps/web/src/server/auth/flow.int.test.ts",
+      "sha256": "45a12bbf9a3032e6a71c0243401e9dcb9b8ef42fef6f869e8ba07d15662fe04e"
+    },
+    {
+      "path": "apps/web/src/server/auth/gateway.test.ts",
+      "sha256": "51ee9427521d9cb61e2a04e92968ae6d7b286a7ee5b51694a5f79fffc82bd1ff"
+    },
+    {
+      "path": "apps/web/src/server/auth/deleting-account-sign-in.int.test.ts",
+      "sha256": "8446a62d6db44c1c48954c33e3266c1995f566c8edc7fdf4955d17be07bd7a1a"
+    },
+    {
+      "path": "apps/web/src/server/auth/deletion-recovery.int.test.ts",
+      "sha256": "4c21352027cd8df3322996566a58f100236e94379b5e1bb57cf1b2023c947c2a"
+    },
+    {
+      "path": "packages/core/src/acc/signup.int.test.ts",
+      "sha256": "e7c9693284baa5aabd91e8113a48a31c23a1be83dc383adfaccb7c910c2f3e13"
+    },
+    {
+      "path": "packages/core/src/acc/profile.int.test.ts",
+      "sha256": "e5a1e37eff45a7642df16259449e81a2eb54c56b8ad2899bd86ebc43a01c7857"
+    },
+    {
+      "path": "packages/core/src/acc/acc.test.ts",
+      "sha256": "60a247ad6ebd44d5bb131d5bfe78fe3ae604cb43da63d40d29a759a4d7784775"
+    },
+    {
+      "path": "packages/core/src/acc/jobs.test.ts",
+      "sha256": "8a98c01cfe3f18ed5c4aac926a1d08bf9ff06140bf3f66b64754096fb09a66b0"
+    },
+    {
+      "path": "packages/core/src/plt/account-orphans.int.test.ts",
+      "sha256": "e63b19dfe48844cbd8e011aea5ae47370c1083d7eb9416f538119009c62cee11"
+    },
+    {
+      "path": "packages/core/src/db/foreign-key-indexes.int.test.ts",
+      "sha256": "ff16403a4fa0976bbd67ae7138604a0ac05e414d5afa3dc4cccfbe88a7f67a4f"
+    },
+    {
+      "path": "tools/test/fk-follows-capability-map.test.ts",
+      "sha256": "a848b9a85e5ea16fda5403d7ed1e64522e32dbdfed4c65752dfed35ec7a65258"
+    },
+    {
+      "path": "tools/db-apply/plan.test.ts",
+      "sha256": "eefa34fe27169de2525d2acffd75524b635dd7c54c51c71a24d971f1791d2fd0"
+    },
+    {
+      "path": "apps/web/src/server/admin-data.int.test.ts",
+      "sha256": "54f7b17e0d14ec7eb049a94fb9e75468953c0e73e2e455a3a1bdd369c9667c05"
+    },
+    {
+      "path": "tools/schema-version/build.test.ts",
+      "sha256": "91f382ae31bd11651089aecd2cfd55f59154a2d7acbd03e2977290611b76a5a4"
+    },
+    {
+      "path": "packages/core/src/plt/schema-version.test.ts",
+      "sha256": "56f80906191b6ad10b24f1d0922119abec1e320b526ebfda443e29fef75c35bd"
+    },
+    {
+      "path": "tools/test/proc-failed-run-index-migration.test.ts",
+      "sha256": "da54497815f2c50fea35d74088eefcd5ee9d2dce07a215c0755f69ac54c19ba9"
+    },
+    {
+      "path": "packages/core/src/proc/create-run.test.ts",
+      "sha256": "b27ee2d2288f799e4f277b6d6a019a1a182b1de4e66ce6aa5890f958fe6e72c9"
+    },
+    {
+      "path": "packages/core/src/proc/steps/fail-run.test.ts",
+      "sha256": "b88bdf93cf766821c71ba3003f6697ca76ce80c0b687283c5697e23ceb865619"
+    },
+    {
+      "path": "packages/core/src/proc/steps/runtime.test.ts",
+      "sha256": "44aa4a1e074354d1a7387d812ccb6861720e07b58ae248e2ad55edadb32e00a5"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TP-1",
+      "file": "packages/core/src/acc/jobs.test.ts",
+      "maps_to_criteria": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-4",
+        "AC-5",
+        "AC-6",
+        "AC-7",
+        "AC-8",
+        "AC-9",
+        "AC-10",
+        "AC-11",
+        "AC-12",
+        "AC-13",
+        "AC-14",
+        "AC-15",
+        "AC-16",
+        "AC-17",
+        "AC-18",
+        "AC-19",
+        "AC-20",
+        "AC-21",
+        "AC-22",
+        "AC-23",
+        "AC-24",
+        "AC-26"
+      ],
+      "name": "پیش‌نویس؛ شرط‌ها در assumptions کارت. The unit suite is green on head, including the unchanged locked unit tests in files (acc, acc jobs, auth gateway, FK direction, db-apply plan, schema-version build and guard, the P2-02 migration test and the three proc tests that mock acc) and the new apps/web/src/server/auth/gateway-delete.test.ts and apps/web/src/server/auth/signin-root-handle.test.ts. TP-1 covers the unit command only and claims no int run. The int scenarios below run in CI test:int on the same head and are judged from that run and the diff: each name is one exact, unique string literal in the diff, and CI shows the three new int files passing with no skip and counts that include them. packages/core/src/acc/signin-fence.int.test.ts: «fence: migration shape, only user_id and fenced_at, RLS on, no FK, app role select and insert only» (AC-2, AC-3); «fence: no account row commits one fence» (AC-5, AC-9); «fence: active account under the lock writes nothing» (AC-5, AC-10); «fence: tombstoned account under the lock writes nothing» (AC-5, AC-8); «fence: completeSignIn after a fence returns no_account and inserts nothing» (AC-6, AC-11); «fence: with a barrier on two connections a user never has both a fence and an account» (AC-3, AC-11); «fence: negative control, a variant without the lock reproduces the destructive race» (AC-17); «fence: positive control, the design keeps the real account of B» (AC-17); «fence: SZ, completeSignIn no_account, nothing changes» (AC-6); «T-race: create first, waiting claim active, no fence» (AC-10, AC-19); «T-race: fence first, waiting completeSignIn no_account, no account» (AC-11, AC-19); «T-race: negative control, account read in the lock statement races» (AC-17, AC-19); «T-race: the waiting side is seen waiting on the lock in both directions» (AC-19); «T-race: the lock is gone right after COMMIT and after ROLLBACK, before any further statement» (AC-19); «T-race: recorded statements, the lock statement is separate and both reads follow it» (AC-19); «fence: a creation that has read the fence table holds the runbook lock until it ends, and the runbook insert then sees its account» (AC-3); «fence: a creation that reaches the fence table under the runbook lock waits and then returns no_account» (AC-3); «T-iso: repeatable read default, effective level recorded, a refusal sends no read and writes nothing» (AC-20); «T-iso: serializable default, effective level recorded, a refusal sends no read and writes nothing» (AC-20); «T-iso: a lock statement that reports repeatable read or serializable makes both throw with no further statement» (AC-20); «T-nested: transaction handle, both throw with no recorded statement before the throw, nothing after outer commit» (AC-23); «T-commit: fenced stays pending while the COMMIT answer is held, then a second connection sees the fence» (AC-22); «T-commit: created stays pending while the COMMIT answer is held, then a second connection sees the account» (AC-22); «T-commit: a failed COMMIT rejects fenced and created and writes nothing» (AC-12, AC-22). The apps/web scenarios are in TP-2. The locked int tests in files stay green in the same CI run and the CI step «Generated DB types match the migrations» is green (AC-4, AC-15); a red reader of migrations or the catalog stops the Task (AC-15). gateway.ts, account.ts, tools/capability-map.json, apps/web/src/server/api.ts, apps/web/src/server/routes.ts and packages/core/src/db/index.ts equal their base blobs at head (AC-14, AC-15, AC-22, AC-24). From the diff, docs/runbooks/USER_ACCOUNT_REMOVAL.md gains exactly the AC-26 text at the stated lines and nothing else (AC-26). AC-1, AC-4, AC-16 and AC-18 are judged from the diff and the report."
+    },
+    {
+      "id": "TP-2",
+      "file": "apps/web/src/server/auth/gateway.test.ts",
+      "name": "The same single pnpm test:unit run as TP-1, which includes the unchanged locked apps/web/src/server/auth/gateway.test.ts and the two new apps/web unit files below; TP-2 claims only that run and no int run. TP-2 holds the apps/web names only because one name may not pass 4000 characters. The apps/web int scenarios below run in CI test:int on the same head and are judged from that run and the diff under the same rules as TP-1. apps/web/src/server/auth/signin-race.int.test.ts: «callback: tombstoned account, no Auth deletion of any kind, account and financial rows unchanged» (AC-7, AC-8); «callback: active claim, no deletion» (AC-7, AC-10); «callback: claim throws, no deletion» (AC-7, AC-12); «callback: fenced user deleted once» (AC-7, AC-9); «callback: active account signs in, no deletion» (AC-13); «callback: SZ, claim active, sign-out only, no deletion» (AC-6, AC-7); «T-order: while the claim is pending no signOut and no deleteUser starts; after the claim rejects, signOut runs and no deleteUser is sent» (AC-7, AC-21); «T-order: no deleteUser while signOut is pending, and none after it rejects» (AC-7, AC-21); «T-order: the callback does not return before deleteUser settles» (AC-21). apps/web/src/server/auth/signin-unknown.int.test.ts, mock only at the Auth boundary, each case judged on its own as AC-12 states it: «unknown: delete error» and «unknown: timeout», with no deletion effect: the fence stays and no account is created; with the Auth user still present and no account row at the claim, the next sign-in of the same Auth user returns no_account, the claim returns fenced, signOut succeeds and deleteUser is sent again. «unknown: lost response after effect»: the test checks the state only: the fence stays, there is no account row and no Auth user; no next sign-in of that id is run. «unknown: restart between fence and delete»: no deleteUser is sent in the first run; with the Auth user still present and no account row at the claim, the next sign-in of the same Auth user returns no_account, the claim returns fenced, signOut succeeds and deleteUser is sent. «unknown: lost commit answer of the claim»: the first run sends signOut and no deleteUser; the fence stays; with the Auth user still present and no account row at the claim, the next sign-in, even with a valid intent, returns no_account, the claim returns fenced, signOut succeeds and deleteUser is sent. «unknown: claim fails before commit», for a user with no fence before: no fence is written, signOut runs and no deleteUser is sent; the next sign-in with a valid intent creates the account. «unknown: repeat claim fails before commit, the earlier fence stays», for a user who already has a fence: the earlier fence stays, signOut runs and no deleteUser is sent; with the Auth user still present and no account row at the claim, the next sign-in returns no_account, the claim returns fenced, signOut succeeds and deleteUser is sent (AC-12, AC-22). In SZ, where an account exists for the same id by the claim, the claim returns active and only signOut runs, in every case above, as the SZ name of signin-race states (AC-6, AC-12). apps/web/src/server/auth/gateway-delete.test.ts: «gateway: deleteUser default has no second argument» and «gateway: deleteUser passes the error on» (AC-14). apps/web/src/server/auth/signin-root-handle.test.ts (unit): «root handle: authCallback and devAuthSession routes are not idempotency required» (AC-24).",
+      "maps_to_criteria": [
+        "AC-6",
+        "AC-7",
+        "AC-8",
+        "AC-9",
+        "AC-10",
+        "AC-12",
+        "AC-13",
+        "AC-14",
+        "AC-21",
+        "AC-22",
+        "AC-24"
+      ]
+    }
+  ]
+}
