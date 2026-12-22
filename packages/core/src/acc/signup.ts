@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { type Database, type Tx, withTransaction } from "../db";
 import type { DocumentVersions } from "./documents";
+import { assertRootHandle, hasSignInFence, lockSignIn } from "./signin-fence";
 
 export interface SignupIntent {
   id: string;
@@ -37,19 +38,29 @@ export type SignInOutcome =
   | { kind: "created" }
   /** An existing account; any fresh declarations were recorded. */
   | { kind: "signed_in" }
-  /** No account and no valid declarations: nothing is created (FR-ACC-001). */
+  /**
+   * Nothing is created or changed (FR-ACC-001): no account and no valid declarations, or a
+   * tombstoned account, or a sign-in fence for this user (P12-12), with or without an account row.
+   */
   | { kind: "no_account" };
 
 /**
  * FR-ACC-001 and FR-ACC-002, back from Google with a verified Auth user. In one transaction:
  * the intent is locked and used at most once, the account is created only from a valid intent,
  * and a second callback for the same sign-in finds the account instead of making another.
+ * P12-12: the transaction first takes the per-user sign-in lock (lockSignIn), then reads the
+ * sign-in fence in a separate statement; a fenced user gets no_account and nothing is written.
+ * It refuses a transaction handle: it opens its own top-level transaction (signin-fence.ts).
  */
 export async function completeSignIn(
   db: Database,
   input: { userId: string; intentId: string | null; now: Date },
 ): Promise<SignInOutcome> {
-  return withTransaction(db, async (tx) => {
+  assertRootHandle(db);
+  return await withTransaction(db, async (tx): Promise<SignInOutcome> => {
+    await lockSignIn(tx, input.userId);
+    if (await hasSignInFence(tx, input.userId)) return { kind: "no_account" };
+
     const intent = input.intentId === null ? undefined : await lockIntent(tx, input.intentId);
     const usable =
       intent !== undefined &&

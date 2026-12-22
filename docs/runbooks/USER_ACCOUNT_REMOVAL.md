@@ -48,3 +48,36 @@ hard delete بیرون از برنامه مسیر privacy را دور می‌ز�
 
 - این روال از ردیف یتیم تازه پیشگیری می‌کند، ولی ردیف‌های یتیم موجود را پاک نمی‌کند. شمار ردیف یتیم امروز Not Verified است.
 - پاسخ به درخواست دسترسی و حمل داده روال جدا دارد: `DATA_ACCESS_REQUEST.md`.
+
+## ۶. شمار «حساب و حصار ورود» در مرز استقرار
+
+این بخش به استقرار حصار ورود (`acc.signin_fence`) مربوط است. ساخت پیش از حصار (build کهنه) حصار را نمی‌بیند و می‌تواند برای کاربر حصاردار حساب بسازد. اگر حذف Auth پیشینِ همان کاربر دیرتر بنشیند، آن حساب با cascade می‌رود. ساخت دارای حصار چنین حسابی نمی‌سازد و برای آن فقط نتیجهٔ `no_account` و خروج می‌دهد.
+
+فقط مالک این query فقط‌خواندنی را اجرا می‌کند: یک بار در پایان پنجرهٔ دو build استقرار حصار، و یک بار پس از هر برگشت به build پیش از حصار. این query در یک تراکنش فقط‌خواندنی اجرا می‌شود و سنجش دید و شمار را در یک سطر می‌دهد:
+
+```sql
+BEGIN TRANSACTION READ ONLY;
+SELECT
+  current_user AS effective_role,
+  (
+    pg_catalog.has_schema_privilege(current_user, 'acc', 'USAGE')
+    AND pg_catalog.has_table_privilege(current_user, 'acc.user_account', 'SELECT')
+    AND NOT pg_catalog.row_security_active('acc.user_account')
+  ) AS accounts_full_visibility,
+  (
+    pg_catalog.has_schema_privilege(current_user, 'acc', 'USAGE')
+    AND pg_catalog.has_table_privilege(current_user, 'acc.signin_fence', 'SELECT')
+    AND NOT pg_catalog.row_security_active('acc.signin_fence')
+  ) AS fence_full_visibility,
+  (
+    SELECT count(*)
+    FROM acc.signin_fence AS f
+    JOIN acc.user_account AS a ON a.id = f.user_id
+  ) AS account_and_fence;
+ROLLBACK;
+```
+
+- مرز پاک فقط وقتی است که هر دو ستون سنجش `true` است و شمار `0` است.
+- اگر یکی از دو ستون `false` یا `NULL` است، صفر یا نتیجهٔ خالی پذیرفته نیست، چون دید کامل نقش اجراکننده نشان داده نشده است: ایست.
+- شمار بالای صفر، یا هر خطا: ایست. هیچ ردیفی با دست تغییر نمی‌کند و هیچ حذفی انجام نمی‌شود؛ هر مورد جدا نزد مالک می‌رود. اگر شمار روزی بالای صفر شد، پرسش trigger نزد مالک برمی‌گردد.
+- شمار، شناسه یا هر دادهٔ کاربر در Issue، PR، کامنت یا لاگ نوشته نمی‌شود.

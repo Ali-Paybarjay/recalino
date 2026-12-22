@@ -2,9 +2,11 @@ import "server-only";
 import {
   type AccSettings,
   CURRENT_VERSIONS,
+  claimSignInFence,
   completeSignIn,
   createSignupIntent,
   readAccSettings,
+  type SignInFenceClaim,
 } from "@recalino/core/acc";
 import { errors, removeBrowserPushSubscription } from "@recalino/core/plt";
 import { cookies } from "next/headers";
@@ -79,7 +81,8 @@ export function startHandler(deps: FlowDeps = defaultFlowDeps): Handler {
 /**
  * FR-ACC-001 and FR-ACC-002, step 2 (GET /auth/callback): verify the return from Google, then
  * create or open the account in one transaction with the declarations. Without declarations and
- * without an account, the Supabase sign-in is undone and its user deleted: nothing remains.
+ * without an account, the Supabase sign-in is undone and, once its sign-in fence is committed
+ * (P12-12), its user deleted: nothing remains. A tombstoned account is only signed out.
  */
 export function callbackHandler(deps: FlowDeps = defaultFlowDeps): Handler {
   return async ({ request, db }) => {
@@ -99,8 +102,17 @@ export function callbackHandler(deps: FlowDeps = defaultFlowDeps): Handler {
 
     const outcome = await completeSignIn(db, { userId: user.id, intentId, now: deps.now() });
     if (outcome.kind === "no_account") {
+      // P12-12 (R2-P1209-02): the Auth user is removed only once a fence for it is committed,
+      // under the lock account creation takes too, and no account row exists. An active or
+      // tombstoned account, or a claim that throws (an unknown outcome), means sign-out only.
+      let claim: SignInFenceClaim | "unknown";
+      try {
+        claim = await claimSignInFence(db, user.id);
+      } catch {
+        claim = "unknown";
+      }
       await deps.auth.signOut();
-      await deps.auth.deleteUser(user.id);
+      if (claim === "fenced") await deps.auth.deleteUser(user.id);
       throw errors.unauthenticated();
     }
     return { redirect: outcome.kind === "created" ? "/setup" : safeReturnPath(next) };
