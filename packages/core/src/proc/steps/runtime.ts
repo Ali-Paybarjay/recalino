@@ -32,7 +32,7 @@ import {
   readOwnedObject,
   readPltSettings,
 } from "../../plt";
-import { beginProviderStep, finishProviderStep } from "../../quota";
+import { beginProviderStep, closedHoldCostRecorded, finishProviderStep } from "../../quota";
 import { appendContentVersion, automaticSourceRole, sourceContentSchema } from "../../src";
 import type { RunSource } from "../contracts";
 import { knowledgeTruncationSchema } from "../knowledge-compact";
@@ -40,6 +40,7 @@ import { usesContentKnowledgeContract } from "../knowledge-contract";
 import { knowledgeRepairDetailSchema } from "../knowledge-generation";
 import { knowledgeSchemaFailureSchema } from "../knowledge-generation-step";
 import { ownedRun } from "../runs";
+import { reconcileHoldCloseEnabled } from "../settings";
 
 // The voice diarizer's types, moved verbatim from voice-processing.ts, which re-exports them: that
 // module now imports its write boundary from here (P12-01 AC-35), and a type import back from it
@@ -721,6 +722,82 @@ async function beginProviderAttempt<T>(
   });
 }
 /**
+ * P12-10 (AC-3): the one definition of the record of a hold closed at the maximum, for one attempt:
+ * the attempt is unresolved (started or uncertain), its own hold is closed, and a provider cost row
+ * carries its id (the quota part, closedHoldCostRecorded). All three parts of the same attempt are
+ * needed. They say nothing about who closed the hold: a dispatch close (closeHoldAtMaximum) and a
+ * reconciliation close (proc/maintenance.ts) leave the same record.
+ */
+export async function holdClosedRecord(db: Database | Tx, attemptId: string): Promise<boolean> {
+  const attempt = await db
+    .selectFrom("proc.provider_attempt")
+    .select(["id", "state", "hold_id", "operation_key"])
+    .where("id", "=", attemptId)
+    .executeTakeFirst();
+  if (!attempt || !["started", "uncertain"].includes(attempt.state)) return false;
+  return closedHoldCostRecorded(db, {
+    holdId: attempt.hold_id,
+    operationKey: attempt.operation_key,
+    attemptId: attempt.id,
+  });
+}
+/**
+ * P12-10 (AC-4): whether an outcome of this attempt is observed as one that came after its hold
+ * was closed. Decided only from the database and the switch (AC-11), never from process memory;
+ * with the switch off nothing is read, so every statement stays as before.
+ */
+export async function observeHoldClosedRecord(
+  db: Database | Tx,
+  attemptId: string,
+  enabled: boolean = reconcileHoldCloseEnabled(),
+): Promise<boolean> {
+  if (!enabled) return false;
+  return holdClosedRecord(db, attemptId);
+}
+/**
+ * P12-10 (AC-4): the two observation lines, with the keys of provider_result_not_committed only.
+ * `provider_settle_after_hold_closed`: a settle that committed on a hold already closed (no second
+ * row); `provider_result_after_hold_closed`: a response or failure refused, after its rollback.
+ * Observation only: a failing logger changes no result and no record.
+ */
+function logAfterHoldClosed<T>(
+  call: ProviderCall<T>,
+  attempt: ProviderAttempt,
+  event: "provider_settle_after_hold_closed" | "provider_result_after_hold_closed",
+  requestId: string | null | undefined,
+) {
+  const { job } = call;
+  try {
+    job.log?.("warn", event, {
+      module: "proc",
+      job_id: job.job.id,
+      attempt: job.job.attempt,
+      code:
+        event === "provider_settle_after_hold_closed"
+          ? "settled_after_hold_closed"
+          : "refused_after_hold_closed",
+      reason: attempt.operation_key,
+      request_id: requestId ?? undefined,
+    });
+  } catch {
+    // Observation only (AC-4).
+  }
+}
+/** P12-10 (AC-4): after a refused outcome rolled back, the committed record decides the line. */
+async function observeRefusedAfterHoldClosed<T>(
+  call: ProviderCall<T>,
+  attempt: ProviderAttempt,
+  requestId: string | null | undefined,
+) {
+  try {
+    if (await observeHoldClosedRecord(call.job.db, attempt.id))
+      logAfterHoldClosed(call, attempt, "provider_result_after_hold_closed", requestId);
+  } catch {
+    // Observation only (AC-4): a failed read changes nothing of the refusal.
+  }
+}
+
+/**
  * QUA-01: settles a valid response and saves its checkpoint in one commit. ADR-0004 rule 4
  * (P11-02, C8-6, C9-13): only with the job's authority, checked first in the same transaction.
  * A response that arrives after the claim became void commits nothing from this worker: no
@@ -744,6 +821,8 @@ async function commitProviderOutput<T>(
   onCommit: ((tx: Tx, output: T) => Promise<void>) | undefined,
 ): Promise<T> {
   const { job, ctx, runId, step, provider } = call;
+  // P12-10 (AC-4): read in the transaction before the settle; the line is written after commit.
+  let settledAfterHoldClosed = false;
   return job.db
     .transaction()
     .execute(async (tx): Promise<{ output: T } | { notOwned: string | undefined } | null> => {
@@ -767,6 +846,7 @@ async function commitProviderOutput<T>(
             .executeTakeFirstOrThrow()
         ).state === "succeeded";
       if (!replayed) {
+        settledAfterHoldClosed = await observeHoldClosedRecord(tx, attempt.id);
         await finishProviderStep(
           tx,
           ctx,
@@ -814,6 +894,8 @@ async function commitProviderOutput<T>(
       return { output };
     })
     .then((committed) => {
+      if (settledAfterHoldClosed)
+        logAfterHoldClosed(call, attempt, "provider_settle_after_hold_closed", result.requestId);
       if (committed === null) throw new JobCancelled();
       // Committed by now: only the accounting of the attempt; the caller stands aside.
       if ("notOwned" in committed) throw new ResponseNotOwned(committed.notOwned);
@@ -835,6 +917,8 @@ async function recordProviderFailure<T>(
   call: ProviderCall<T>,
   attempt: ProviderAttempt,
   providerError: ProviderError,
+  /** P12-10 (AC-4): set in the transaction when this outcome settles a hold already closed. */
+  observed: { settledAfterHoldClosed: boolean } = { settledAfterHoldClosed: false },
 ): Promise<{ notOwned: string } | undefined> {
   const { job, ctx, runId, step, model, provider } = call;
   return job.db.transaction().execute(async (tx) => {
@@ -847,6 +931,7 @@ async function recordProviderFailure<T>(
       .forUpdate()
       .executeTakeFirstOrThrow();
     if (current.state === "succeeded") return undefined;
+    observed.settledAfterHoldClosed = await observeHoldClosedRecord(tx, attempt.id);
     if (providerError.uncertain) await closeHoldAtMaximum(tx, call, attempt);
     else
       await finishProviderStep(
@@ -1001,7 +1086,10 @@ export async function providerStep<T>(
     return await commitProviderOutput(call, attempt, result, parsed.data, options.onCommit);
   } catch (error) {
     if (error instanceof ResponseNotOwned) throw runNotOwned(job, error.kind, "response");
-    if (isJobLeaseLost(error)) traceUncommittedResult(call, attempt, requestId);
+    if (isJobLeaseLost(error)) {
+      traceUncommittedResult(call, attempt, requestId);
+      await observeRefusedAfterHoldClosed(call, attempt, requestId);
+    }
     if (error instanceof JobCancelled) throw error;
     const providerError =
       error instanceof ProviderError
@@ -1011,12 +1099,19 @@ export async function providerStep<T>(
           : new ProviderError("provider_outcome_unknown", false, true);
     requestId ??= providerError.accounting?.requestId;
     let recorded: Awaited<ReturnType<typeof recordProviderFailure>>;
+    const observed = { settledAfterHoldClosed: false };
     try {
-      recorded = await recordProviderFailure(call, attempt, providerError);
+      recorded = await recordProviderFailure(call, attempt, providerError, observed);
     } catch (recordError) {
-      if (isJobLeaseLost(recordError)) traceUncommittedResult(call, attempt, requestId);
+      if (isJobLeaseLost(recordError)) {
+        traceUncommittedResult(call, attempt, requestId);
+        await observeRefusedAfterHoldClosed(call, attempt, requestId);
+      }
       throw recordError;
     }
+    // P12-10 (AC-4): committed by now; the settle found its hold already closed.
+    if (observed.settledAfterHoldClosed)
+      logAfterHoldClosed(call, attempt, "provider_settle_after_hold_closed", requestId);
     // Committed by now: only the accounting of the attempt; the caller stands aside (AC-27).
     if (recorded) throw runNotOwned(job, recorded.notOwned, "response");
     // OPS-02: the provider's code and transport cause only, never its output (PRD-PRIV-06).

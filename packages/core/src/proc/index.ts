@@ -73,14 +73,22 @@ export {
 } from "./learner-context";
 export {
   type AuxiliaryRunClosedHook,
+  closeUnownedHold,
+  closeUnownedHolds,
   ENDED_JOB_RUN_ERROR,
   endedJobRunOutcome,
   expireAwaitingUploads,
   expiredUploadCode,
+  type HoldCloseJob,
+  type HoldCloseOptions,
+  type OwnerJobKind,
   processingPeriodicJobs,
   type RunClosedHook,
   reconcileEndedJobRuns,
+  runOwnerJobKind,
   runsLeftByEndedJobs,
+  type UnownedHoldAttempt,
+  unownedHoldAttempts,
 } from "./maintenance";
 export { reconcileProcessingNotifications, recordProcessingNotification } from "./notifications";
 export { processingOperationalSummary } from "./operations";

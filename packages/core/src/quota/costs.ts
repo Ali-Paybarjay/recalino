@@ -219,6 +219,26 @@ export async function finishProviderStep(
   input: ProviderCost,
   now = new Date(),
 ) {
+  // P12-10 (AC-4, AC-7): what is recorded, returned or refused stays as it was; the row's date is
+  // the settle's own time, as before.
+  await settleHold(tx, ctx, holdId, input, now, "now");
+}
+
+/**
+ * The one settle of a hold, shared by finishProviderStep and closeUnownedHoldAtMaximum (P12-10
+ * AC-2: no parallel path). `accountedAt` chooses the cost row's date: the settle's time (`now`), or
+ * the hold's own creation (`hold_created_at`, AC-7) for a close of a hold its job no longer owns.
+ * The hold's closed_at is always the real time of the close (`now`). True only when this call
+ * inserted the row and closed the hold.
+ */
+async function settleHold(
+  tx: Tx,
+  ctx: LearnerContext,
+  holdId: string,
+  input: ProviderCost,
+  now: Date,
+  accountedAt: "now" | "hold_created_at",
+): Promise<boolean> {
   const usage = providerUsageSchema.parse(input.usage);
   for (const value of [input.actualMicros, input.estimatedMicros])
     if (value !== null && value !== "hold_maximum") micros.parse(value);
@@ -245,7 +265,7 @@ export async function finishProviderStep(
   const estimatedMicros = atMaximum ? Number(hold.maximum_micros) : input.estimatedMicros;
   if (hold.closed_at) {
     // P9-05: an unknown outcome closes its hold once; a hold already closed stays as recorded.
-    if (atMaximum) return;
+    if (atMaximum) return false;
     const prior = await tx
       .selectFrom("quota.provider_cost")
       .selectAll()
@@ -262,7 +282,7 @@ export async function finishProviderStep(
       Number(prior.estimated_micros) === Number(hold.maximum_micros) &&
       canonicalJson(prior.usage) === canonicalJson({})
     )
-      return;
+      return false;
     if (
       !prior ||
       prior.provider !== input.provider ||
@@ -274,7 +294,7 @@ export async function finishProviderStep(
       canonicalJson(prior.usage) !== canonicalJson(usage)
     )
       throw errors.idempotencyMismatch();
-    return;
+    return false;
   }
   await tx
     .insertInto("quota.provider_cost")
@@ -292,12 +312,112 @@ export async function finishProviderStep(
       usage: JSON.stringify(usage),
       run_id: input.runId ?? null,
       attempt_id: input.attemptId ?? null,
-      created_at: now,
+      // P12-10 (AC-7): the accounting date; a reconciliation close dates its row as its hold.
+      created_at: accountedAt === "hold_created_at" ? hold.created_at : now,
     })
     .execute();
-  await tx
+  if (accountedAt === "now") {
+    // The statement every existing settle writes, unchanged (AC-4, AC-21).
+    await tx
+      .updateTable("quota.cost_hold")
+      .set({ closed_at: now })
+      .where("id", "=", hold.id)
+      .execute();
+    return true;
+  }
+  const closed = await tx
     .updateTable("quota.cost_hold")
     .set({ closed_at: now })
     .where("id", "=", hold.id)
+    .where("closed_at", "is", null)
+    .executeTakeFirst();
+  // P12-10 (AC-5, AC-29): locked and read open above, so one row; zero rows is never a success,
+  // and the error rolls back the cost row inserted with it.
+  if (Number(closed.numUpdatedRows) !== 1) throw new Error("cost hold close updated no row");
+  return true;
+}
+
+/** What a reconciliation close records of the attempt whose hold it closes (P12-10 AC-2). */
+export interface UnownedHoldClose {
+  operationKey: string;
+  provider: string;
+  model: string;
+  priceVersion: string | null;
+  runId: string;
+  attemptId: string;
+}
+
+/**
+ * P12-10 (AC-2, AC-7; ADR-0004 rule 7): closes the open hold of a provider attempt whose job no
+ * longer owns it, at the hold's own maximum and currency, through the same settle as every other
+ * close at the maximum (settleHold). The cost row is dated as the hold (`created_at`), so it lands
+ * in the hold's own day and month; the hold's closed_at is the real time of the close (`now`).
+ * The caller has checked its job's authority and the attempt in this same transaction. True only
+ * when this call wrote the one row and closed the hold; a hold already closed changes nothing.
+ */
+export async function closeUnownedHoldAtMaximum(
+  tx: Tx,
+  ctx: LearnerContext,
+  holdId: string,
+  input: UnownedHoldClose,
+  now: Date,
+): Promise<boolean> {
+  return settleHold(
+    tx,
+    ctx,
+    holdId,
+    {
+      operationKey: input.operationKey,
+      provider: input.provider,
+      model: input.model,
+      // Not compared and not recorded at the maximum: the row takes the hold's own currency.
+      currency: "XXX",
+      actualMicros: null,
+      estimatedMicros: "hold_maximum",
+      priceVersion: input.priceVersion,
+      usage: {},
+      runId: input.runId,
+      attemptId: input.attemptId,
+    },
+    now,
+    "hold_created_at",
+  );
+}
+
+/**
+ * P12-10 (AC-3): the quota part of the record of a hold closed at the maximum: the attempt's hold
+ * (`holdId`, with the attempt's operation key) is closed and a provider cost row carries the
+ * attempt's id. The attempt part (started or uncertain) is PROC's; the two together are the one
+ * definition (proc/steps/runtime.ts holdClosedRecord). Neither part says who closed the hold.
+ */
+export async function closedHoldCostRecorded(
+  db: Database | Tx,
+  input: { holdId: string; operationKey: string; attemptId: string },
+): Promise<boolean> {
+  const row = await db
+    .selectFrom("quota.cost_hold as hold")
+    .innerJoin("quota.provider_cost as cost", "cost.operation_key", "hold.operation_key")
+    .select("cost.id")
+    .where("hold.id", "=", input.holdId)
+    .where("hold.operation_key", "=", input.operationKey)
+    .where("hold.closed_at", "is not", null)
+    .where("cost.attempt_id", "=", input.attemptId)
+    .executeTakeFirst();
+  return row !== undefined;
+}
+
+/** P12-10 (AC-22): which of these holds are still open; read only, for the shared selection. */
+export async function openHoldIds(
+  db: Database | Tx,
+  holdIds: readonly string[],
+): Promise<Set<string>> {
+  const ids = [...new Set(holdIds)];
+  if (!ids.length) return new Set();
+  const rows = await db
+    .selectFrom("quota.cost_hold")
+    .select("id")
+    .where("id", "in", ids)
+    .where("closed_at", "is", null)
     .execute();
+  return new Set(rows.map((row) => row.id));
 }
