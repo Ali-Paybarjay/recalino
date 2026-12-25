@@ -7,7 +7,13 @@ import { LOCAL_ADMIN_DATABASE_URL, testDatabaseUrl } from "../../test/local-db";
 import { connectionConfig, createDatabase, type Database, type DB } from "../db";
 import { tombstoneAccount } from "./account";
 import { CURRENT_VERSIONS } from "./documents";
-import { claimSignInFence, SignInIsolationError, signInLockKey } from "./signin-fence";
+import {
+  canonicalUserId,
+  claimSignInFence,
+  SignInIsolationError,
+  SignInUserIdError,
+  signInLockKey,
+} from "./signin-fence";
 import { completeSignIn, createSignupIntent } from "./signup";
 
 // P12-12 (R2-P1209-02): the sign-in fence on real Postgres, with independent connections and an
@@ -985,6 +991,128 @@ describe("sign-in fence: races on two connections (P12-12 AC-3, AC-10, AC-11, AC
       await runbook.query("rollback").catch(() => {});
       await runbook.end();
       await b.close();
+    }
+  });
+});
+
+/** Other text forms of the canonical uuid `userId`, each of which PostgreSQL reads as that uuid. */
+function otherForms(userId: string) {
+  const hex = userId.replaceAll("-", "");
+  return {
+    upper: userId.toUpperCase(),
+    noHyphens: hex,
+    braced: `{${userId}}`,
+    bracedUpperNoHyphens: `{${hex.toUpperCase()}}`,
+    hyphenEveryFour: (hex.match(/.{4}/g) ?? []).join("-"),
+  };
+}
+
+/** Texts PostgreSQL does not read as a uuid. */
+function notUuids(userId: string) {
+  const hex = userId.replaceAll("-", "");
+  return [
+    "",
+    "not-a-uuid",
+    ` ${userId}`,
+    `${userId} `,
+    `{${userId}`,
+    `${userId}}`,
+    `${hex.slice(0, 3)}-${hex.slice(3)}`,
+    `${hex.slice(0, 4)}--${hex.slice(4)}`,
+    `${hex}-`,
+    hex.slice(1),
+    `${hex}0`,
+    `g${hex.slice(1)}`,
+  ];
+}
+
+describe("sign-in lock key: one uuid, one key (P12-12 AC-3, AC-5, AC-19)", () => {
+  it("fence: every text form PostgreSQL reads as one uuid gives one lock key", async () => {
+    const userId = randomUUID();
+    const key = signInLockKey(userId);
+    for (const [name, form] of Object.entries(otherForms(userId))) {
+      const { rows } = await observer.query<{ same: boolean }>(
+        "select $1::uuid = $2::uuid as same",
+        [userId, form],
+      );
+      expect(rows[0]?.same, name).toBe(true);
+      expect(canonicalUserId(form), name).toBe(userId);
+      expect(signInLockKey(form), name).toBe(key);
+    }
+    expect(signInLockKey(randomUUID())).not.toBe(key);
+  });
+
+  it("fence: two text forms of one uuid wait on one lock in both directions, and a user never has both a fence and an account", async () => {
+    const a = await connection();
+    const b = await connection();
+    try {
+      // Direction 1: A creates with the usual form and stands before COMMIT; B claims with another.
+      const first = await createAuthUser();
+      const heldCreate = a.hold({ match: isCommit, phase: "before" });
+      const create = completeSignIn(a.db, {
+        userId: first,
+        intentId: await intent(),
+        now: new Date(),
+      });
+      await heldCreate.reached;
+      expect(await signInLocksHeld(a.pid, first)).toBe(1);
+      const claim = track(claimSignInFence(b.db, otherForms(first).bracedUpperNoHyphens));
+      const waitingClaim = await seenWaiting(b.pid, "advisory");
+      expect(waitingClaim.wait_event).toBe("advisory");
+      expect(claim.state.settled).toBe(false);
+      heldCreate.release();
+      expect(await create).toEqual({ kind: "created" });
+      expect(await claim.done).toBe("active");
+      const one = await stateOf(first);
+      expect(one.account?.deleted_at).toBeNull();
+      expect(one.fences).toEqual([]);
+
+      // Direction 2: A claims with another form and stands before COMMIT; B creates, usual form.
+      const second = await createAuthUser();
+      const id = await intent();
+      const heldClaim = a.hold({ match: isCommit, phase: "before" });
+      const fence = claimSignInFence(a.db, otherForms(second).hyphenEveryFour);
+      await heldClaim.reached;
+      expect(await signInLocksHeld(a.pid, second)).toBe(1);
+      const late = track(completeSignIn(b.db, { userId: second, intentId: id, now: new Date() }));
+      const waitingCreate = await seenWaiting(b.pid, "advisory");
+      expect(waitingCreate.wait_event).toBe("advisory");
+      expect(late.state.settled).toBe(false);
+      heldClaim.release();
+      expect(await fence).toBe("fenced");
+      expect(await late.done).toEqual({ kind: "no_account" });
+      const two = await stateOf(second);
+      expect(two.account).toBeUndefined();
+      expect(two.fences).toHaveLength(1);
+      expect(await intentConsumed(id)).toBe(false);
+    } finally {
+      await a.close();
+      await b.close();
+    }
+  });
+
+  it("fence: a user id PostgreSQL does not read as a uuid is refused before any statement", async () => {
+    const h = await connection();
+    try {
+      const userId = await createAuthUser();
+      const id = await intent();
+      for (const form of notUuids(userId)) {
+        // PostgreSQL refuses the same text, so the refusal adds no case the database would accept.
+        await expect(observer.query("select $1::uuid", [form]), form).rejects.toThrow(/uuid/);
+        expect(() => canonicalUserId(form), form).toThrow(SignInUserIdError);
+        await expect(claimSignInFence(h.db, form), form).rejects.toBeInstanceOf(SignInUserIdError);
+        await expect(
+          completeSignIn(h.db, { userId: form, intentId: id, now: new Date() }),
+          form,
+        ).rejects.toBeInstanceOf(SignInUserIdError);
+      }
+      expect(h.statements).toEqual([]);
+      const after = await stateOf(userId);
+      expect(after.account).toBeUndefined();
+      expect(after.fences).toEqual([]);
+      expect(await intentConsumed(id)).toBe(false);
+    } finally {
+      await h.close();
     }
   });
 });

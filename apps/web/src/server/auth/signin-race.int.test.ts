@@ -751,3 +751,118 @@ describe("sign-in callback step order (P12-12 AC-7, AC-21)", () => {
     expect(await authUserExists(userId)).toBe(false);
   });
 });
+
+/**
+ * Ends the backend of `pid` from the observer, so a statement held before it is sent never
+ * reaches the database: a real failure to commit, not an error of the test tool.
+ */
+async function endBackend(pid: number) {
+  const { rows } = await observer.query<{ ended: boolean }>(
+    "select pg_catalog.pg_terminate_backend($1, 10000) as ended",
+    [pid],
+  );
+  expect(rows[0]?.ended).toBe(true);
+}
+
+const insertsInto = (table: string) => (text: string) =>
+  text.startsWith("insert into") && text.includes(`"acc"."${table}"`);
+
+describe("sign-in callback and the COMMIT of each step (P12-12 AC-12, AC-22)", () => {
+  it("T-commit, callback: created stays pending while the COMMIT answer of completeSignIn is held, and no deleteUser is sent", async () => {
+    const a = await connection();
+    try {
+      const userId = await createAuthUser();
+      const boundary = authBoundary();
+      const from = mark();
+      const id = await intent();
+      // With valid declarations, the callback's first COMMIT is completeSignIn's: it ran, its
+      // answer is held.
+      const heldAnswer = a.hold({ match: isCommit, nth: 1, phase: "after" });
+      const run = track(callback(boundary, userId, { intentId: id, database: a.db }));
+      await heldAnswer.reached;
+      await roundTrip();
+      expect(run.state.settled).toBe(false);
+      expect(vi.mocked(completeSignIn).mock.results.length - from.signIns).toBe(1);
+      expect(vi.mocked(claimSignInFence).mock.results.length - from.claims).toBe(0);
+      expect(boundary.log).toEqual([]);
+      expect(boundary.deleteCalls).toEqual([]);
+      expect(a.statements.some(insertsInto("user_account"))).toBe(true);
+
+      heldAnswer.release();
+      expect(await run.done).toBe(`${ORIGIN}/setup`);
+      expect(await outcomesSince(from)).toEqual({ signIns: [{ kind: "created" }], claims: [] });
+      expect(boundary.log).toEqual([]);
+      expect(boundary.deleteCalls).toEqual([]);
+      expect(await authUserExists(userId)).toBe(true);
+      // A second connection sees the account at once.
+      const after = await accountRows(userId);
+      expect(after.account?.deleted_at).toBeNull();
+      expect(after.profile).toBeDefined();
+      expect(after.fences).toEqual([]);
+      expect(await intentConsumed(id)).toBe(true);
+    } finally {
+      await a.close();
+    }
+  });
+
+  it("T-commit, callback: a real COMMIT failure of completeSignIn rejects, writes nothing, and no signOut or deleteUser is sent", async () => {
+    // A connection of its own: once ended it serves no other run.
+    const a = await connection();
+    try {
+      const userId = await createAuthUser();
+      const boundary = authBoundary();
+      const from = mark();
+      const id = await intent();
+      const heldCommit = a.hold({ match: isCommit, nth: 1, phase: "before" });
+      const run = track(callback(boundary, userId, { intentId: id, database: a.db }));
+      await heldCommit.reached;
+      // The account was inserted in the open transaction; its COMMIT never reaches the database.
+      expect(a.statements.some(insertsInto("user_account"))).toBe(true);
+      await endBackend(a.pid);
+      heldCommit.release();
+      expect(await run.done).toBe(SIGN_IN_ERROR);
+      expect(await outcomesSince(from)).toEqual({ signIns: ["rejected"], claims: [] });
+      expect(boundary.log).toEqual([]);
+      expect(boundary.deleteCalls).toEqual([]);
+      expect(await authUserExists(userId)).toBe(true);
+      const after = await accountRows(userId);
+      expect(after.account).toBeUndefined();
+      expect(after.profile).toBeUndefined();
+      expect(after.consents).toEqual([]);
+      expect(after.fences).toEqual([]);
+      expect(await intentConsumed(id)).toBe(false);
+    } finally {
+      await a.close();
+    }
+  });
+
+  it("T-commit, callback: a real COMMIT failure of the claim rejects, writes no fence, and only signOut runs", async () => {
+    const a = await connection();
+    try {
+      const userId = await createAuthUser();
+      const boundary = authBoundary();
+      const from = mark();
+      // Without declarations: completeSignIn commits no_account first, then the claim's COMMIT.
+      const heldCommit = a.hold({ match: isCommit, nth: 2, phase: "before" });
+      const run = track(callback(boundary, userId, { database: a.db }));
+      await heldCommit.reached;
+      expect(a.statements.some(insertsInto("signin_fence"))).toBe(true);
+      expect(boundary.log).toEqual([]);
+      await endBackend(a.pid);
+      heldCommit.release();
+      expect(await run.done).toBe(SIGN_IN_ERROR);
+      expect(await outcomesSince(from)).toEqual({
+        signIns: [{ kind: "no_account" }],
+        claims: ["rejected"],
+      });
+      expect(boundary.log).toEqual(["signOut:start", "signOut:resolved"]);
+      expect(boundary.deleteCalls).toEqual([]);
+      expect(await authUserExists(userId)).toBe(true);
+      const after = await accountRows(userId);
+      expect(after.account).toBeUndefined();
+      expect(after.fences).toEqual([]);
+    } finally {
+      await a.close();
+    }
+  });
+});

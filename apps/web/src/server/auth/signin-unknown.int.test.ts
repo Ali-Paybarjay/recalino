@@ -91,6 +91,7 @@ interface Held {
 
 interface Harness {
   db: Database;
+  pid: number;
   statements: string[];
   hold(spec: HoldSpec): Held;
   close(): Promise<void>;
@@ -106,6 +107,8 @@ async function connection(): Promise<Harness> {
     open = false;
   });
   await client.connect();
+  const { rows } = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
+  const pid = Number(rows[0]?.pid);
   const statements: string[] = [];
   const holds: {
     spec: HoldSpec;
@@ -151,6 +154,7 @@ async function connection(): Promise<Harness> {
   const kysely = new Kysely<DB>({ dialect: new PostgresDialect({ pool }) });
   const harness: Harness = {
     db: kysely,
+    pid,
     statements,
     hold(spec) {
       const entry = { spec, seen: 0, reached: deferred<void>(), gate: deferred<Outcome>() };
@@ -170,6 +174,20 @@ async function connection(): Promise<Harness> {
 }
 
 const isCommit = (text: string) => text === "commit";
+const insertsFence = (text: string) =>
+  text.startsWith("insert into") && text.includes('"acc"."signin_fence"');
+
+/**
+ * Ends the backend of `pid` from the observer, so a statement held before it is sent never
+ * reaches the database: a real failure to commit, not an error of the test tool.
+ */
+async function endBackend(pid: number) {
+  const { rows } = await observer.query<{ ended: boolean }>(
+    "select pg_catalog.pg_terminate_backend($1, 10000) as ended",
+    [pid],
+  );
+  expect(rows[0]?.ended).toBe(true);
+}
 
 function track<T>(promise: Promise<T>) {
   const state = { settled: false };
@@ -532,6 +550,82 @@ describe("unknown outcomes after the fence (P12-12 AC-12)", () => {
       const run = track(callback(boundary, userId, { database: a.db }));
       await held.reached;
       held.release("fail");
+      expect(await run.done).toBe(SIGN_IN_ERROR);
+      expect(await outcomesSince(from)).toEqual({
+        signIns: [{ kind: "no_account" }],
+        claims: ["rejected"],
+      });
+      expect(boundary.log).toEqual(["signOut:start", "signOut:resolved"]);
+      expect(boundary.deleteCalls).toEqual([]);
+      const state = await rowsOf(userId);
+      expect(state.fences).toEqual(earlier);
+      expect(state.account).toBeUndefined();
+      await nextSignInRemoves(userId, earlier);
+    } finally {
+      await a.close();
+    }
+  });
+
+  it("unknown: claim fails before commit, a real COMMIT failure: no fence, no deletion, the next sign-in creates", async () => {
+    // A connection of its own: once ended it serves no other run.
+    const a = await connection();
+    try {
+      const userId = await createAuthUser();
+      expect((await rowsOf(userId)).fences).toEqual([]);
+      const boundary = authBoundary();
+      const from = mark();
+      const held = a.hold({ match: isCommit, nth: 2, phase: "before" });
+      const run = track(callback(boundary, userId, { database: a.db }));
+      await held.reached;
+      // The fence was inserted in the open transaction; the connection ends before its COMMIT.
+      expect(a.statements.some(insertsFence)).toBe(true);
+      await endBackend(a.pid);
+      held.release();
+      expect(await run.done).toBe(SIGN_IN_ERROR);
+      expect(await outcomesSince(from)).toEqual({
+        signIns: [{ kind: "no_account" }],
+        claims: ["rejected"],
+      });
+      expect(boundary.log).toEqual(["signOut:start", "signOut:resolved"]);
+      expect(boundary.deleteCalls).toEqual([]);
+      expect(await authUserExists(userId)).toBe(true);
+      expect(await rowsOf(userId)).toEqual({ account: undefined, fences: [] });
+
+      const next = authBoundary();
+      const fromNext = mark();
+      const id = await intent();
+      expect(await callback(next, userId, { intentId: id })).toBe(`${ORIGIN}/setup`);
+      expect(await outcomesSince(fromNext)).toEqual({
+        signIns: [{ kind: "created" }],
+        claims: [],
+      });
+      expect(next.log).toEqual([]);
+      expect(next.deleteCalls).toEqual([]);
+      const after = await rowsOf(userId);
+      expect(after.account?.deleted_at).toBeNull();
+      expect(after.fences).toEqual([]);
+      expect(await intentConsumed(id)).toBe(true);
+    } finally {
+      await a.close();
+    }
+  });
+
+  it("unknown: repeat claim, a real COMMIT failure: the earlier fence stays, no deletion, the next sign-in removes", async () => {
+    const a = await connection();
+    try {
+      const userId = await createAuthUser();
+      expect(await claimSignInFence(db, userId)).toBe("fenced");
+      const earlier = (await rowsOf(userId)).fences;
+      expect(earlier).toHaveLength(1);
+
+      const boundary = authBoundary();
+      const from = mark();
+      const held = a.hold({ match: isCommit, nth: 2, phase: "before" });
+      const run = track(callback(boundary, userId, { database: a.db }));
+      await held.reached;
+      expect(a.statements.some(insertsFence)).toBe(true);
+      await endBackend(a.pid);
+      held.release();
       expect(await run.done).toBe(SIGN_IN_ERROR);
       expect(await outcomesSince(from)).toEqual({
         signIns: [{ kind: "no_account" }],

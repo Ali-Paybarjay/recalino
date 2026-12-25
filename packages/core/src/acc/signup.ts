@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { type Database, type Tx, withTransaction } from "../db";
 import type { DocumentVersions } from "./documents";
-import { assertRootHandle, hasSignInFence, lockSignIn } from "./signin-fence";
+import { assertSignInEntry, hasSignInFence, lockSignIn } from "./signin-fence";
 
 export interface SignupIntent {
   id: string;
@@ -50,13 +50,14 @@ export type SignInOutcome =
  * and a second callback for the same sign-in finds the account instead of making another.
  * P12-12: the transaction first takes the per-user sign-in lock (lockSignIn), then reads the
  * sign-in fence in a separate statement; a fenced user gets no_account and nothing is written.
- * It refuses a transaction handle: it opens its own top-level transaction (signin-fence.ts).
+ * It refuses a transaction handle, as it opens its own top-level transaction, and a user id that
+ * PostgreSQL does not read as a uuid, both before any statement (signin-fence.ts).
  */
 export async function completeSignIn(
   db: Database,
   input: { userId: string; intentId: string | null; now: Date },
 ): Promise<SignInOutcome> {
-  assertRootHandle(db);
+  assertSignInEntry(db, input.userId);
   return await withTransaction(db, async (tx): Promise<SignInOutcome> => {
     await lockSignIn(tx, input.userId);
     if (await hasSignInFence(tx, input.userId)) return { kind: "no_account" };

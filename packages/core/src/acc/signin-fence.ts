@@ -18,7 +18,9 @@ import { type Database, type Tx, withTransaction } from "../db";
  *    other level throws before any read, so the transaction rolls back and writes nothing;
  *  - every statement and the transaction itself are awaited; a result is the resolved value of
  *    withTransaction, which resolves only after a successful COMMIT;
- *  - no outer transaction: both entry points refuse a transaction handle before any statement.
+ *  - no outer transaction: both entry points refuse a transaction handle before any statement;
+ *  - one uuid, one key: the lock key comes from the canonical text of the user id, and both entry
+ *    points refuse, before any statement, a text PostgreSQL does not read as a uuid.
  */
 
 /** The outcome of a fence claim; "fenced" only after its COMMIT succeeded. */
@@ -33,9 +35,42 @@ export type SignInFenceClaim =
 /** Domain of the sign-in lock key, so it never shares a key with another advisory lock. */
 const LOCK_DOMAIN = "recalino.acc.signin_fence.v1:";
 
-/** A fixed 64-bit lock key of one user id: the same id always gives the same key. */
+/**
+ * Every text form PostgreSQL's uuid input reads (string_to_uuid): 32 hex digits of either case,
+ * an optional hyphen after any group of four digits but the last, the whole optionally in braces.
+ */
+const PG_UUID_TEXT = /^(\{?)((?:[0-9a-fA-F]{4}-?){7}[0-9a-fA-F]{4})(\}?)$/;
+
+/** Thrown when a sign-in user id is not a text PostgreSQL reads as a uuid. */
+export class SignInUserIdError extends Error {
+  constructor() {
+    super("Sign-in needs a user id that PostgreSQL reads as a uuid");
+    this.name = "SignInUserIdError";
+  }
+}
+
+/**
+ * The canonical text of a user id (lower case, 8-4-4-4-12), so that every text form of one uuid
+ * names one user and one lock key: both tables key the user by a uuid column, which reads all of
+ * these forms as the same value. A text PostgreSQL does not read as a uuid throws.
+ */
+export function canonicalUserId(userId: string): string {
+  const match = PG_UUID_TEXT.exec(userId);
+  if (match === null) throw new SignInUserIdError();
+  const [, open = "", digits = "", close = ""] = match;
+  if (open.length !== close.length) throw new SignInUserIdError();
+  const hex = digits.replaceAll("-", "").toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * A fixed 64-bit lock key of one user: every text form of the same uuid gives the same key, as
+ * the key is taken from its canonical text (canonicalUserId).
+ */
 export function signInLockKey(userId: string): string {
-  const digest = createHash("sha256").update(`${LOCK_DOMAIN}${userId.toLowerCase()}`).digest();
+  const digest = createHash("sha256")
+    .update(`${LOCK_DOMAIN}${canonicalUserId(userId)}`)
+    .digest();
   return digest.readBigInt64BE(0).toString();
 }
 
@@ -54,6 +89,15 @@ export class SignInIsolationError extends Error {
 export function assertRootHandle(db: Database): void {
   if (db.isTransaction)
     throw new Error("Sign-in must run on the root database handle, not inside a transaction");
+}
+
+/**
+ * The checks both entry points make before any statement is sent: the root handle (AC-23), and a
+ * user id PostgreSQL reads as a uuid, so its lock key is the one every form of that uuid takes.
+ */
+export function assertSignInEntry(db: Database, userId: string): void {
+  assertRootHandle(db);
+  canonicalUserId(userId);
 }
 
 /**
@@ -88,7 +132,7 @@ export async function hasSignInFence(tx: Tx, userId: string): Promise<boolean> {
  * outcome: the caller must not remove the Auth user.
  */
 export async function claimSignInFence(db: Database, userId: string): Promise<SignInFenceClaim> {
-  assertRootHandle(db);
+  assertSignInEntry(db, userId);
   return await withTransaction(db, async (tx): Promise<SignInFenceClaim> => {
     await lockSignIn(tx, userId);
     const account = await tx
