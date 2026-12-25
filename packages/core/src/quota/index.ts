@@ -18,12 +18,16 @@ export {
 export {
   beginProviderStep,
   type CostPolicy,
+  closedHoldCostRecorded,
+  closeUnownedHoldAtMaximum,
   configureCostPolicy,
   costPolicySchema,
   finishProviderStep,
+  openHoldIds,
   type ProviderCost,
   type ProviderStep,
   providerUsageSchema,
+  type UnownedHoldClose,
 } from "./costs";
 export { quotaProcessingFailureCode } from "./failures";
 export {
