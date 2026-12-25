@@ -14,8 +14,9 @@ import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { LOCAL_ADMIN_DATABASE_URL, testDatabaseUrl } from "../../test/local-db";
 import { studyFixture } from "../../test/study-fixture";
+import { lockAccount } from "../acc";
 import { type AiProvider, ProviderError, type ProviderResult, type ProviderSettings } from "../aip";
-import { createDatabase } from "../db";
+import { createDatabase, type Tx } from "../db";
 import { createSession } from "../org";
 import {
   type ClaimedJob,
@@ -41,6 +42,7 @@ import { scheduleAuxiliaryRun } from "./auxiliary";
 import {
   closeUnownedHold,
   closeUnownedHolds,
+  processingPeriodicJobs,
   reconcileEndedJobRuns,
   unownedHoldAttempts,
 } from "./maintenance";
@@ -1117,6 +1119,208 @@ it("rolls back the money close as a whole and closes on the next run", async () 
   expect(await closeUnownedHold(job.ctx, selected, { env: ON })).toBe(false);
   expect(await closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(0);
   expect(await state(s)).toEqual(after);
+});
+
+// AC-29 (4), T4: a close whose conditional update of the open hold changes zero rows is no success,
+// and its error rolls back the cost row inserted with it (costs.ts, the count check after the
+// update). Seeded through the local administrator connection, which only installs and removes it:
+// a temporary row-level BEFORE UPDATE trigger that returns NULL for this hold only, so PostgreSQL
+// skips the row and the update ends normally with a count of zero. The insert and the update
+// themselves are the application role's own.
+it("counts a close that updates zero rows of an open hold as no success, and rolls back its row", async () => {
+  const { s, flight } = await strandedAttempt("proc.capture_transcription", "cancelled");
+  flight.open();
+  await flight.settled;
+  const attempt = await onlyAttempt(s);
+  const before = await state(s);
+  expect(before.holds.find((row) => row.id === attempt.hold_id)?.closed_at).toBeNull();
+  expect(before.costs).toEqual([]);
+  const [selected] = await unownedHoldAttempts(db, { userId: s.x.ctx.userId });
+  if (!selected) throw new Error("Expected a closable attempt");
+  const admin = createDatabase(LOCAL_ADMIN_DATABASE_URL, { maxConnections: 1 });
+  const name = `p12_10_zero_rows_${randomUUID().replaceAll("-", "")}`;
+  try {
+    await sql
+      .raw(
+        `create function public.${name}() returns trigger language plpgsql as $$
+         begin
+           if old.id = '${attempt.hold_id}' then return null; end if;
+           return new;
+         end $$`,
+      )
+      .execute(admin);
+    await sql
+      .raw(
+        `create trigger ${name} before update on quota.cost_hold
+         for each row execute function public.${name}()`,
+      )
+      .execute(admin);
+    const job = await reconcileJob();
+    await expect(closeUnownedHold(job.ctx, selected, { env: ON })).rejects.toThrow(
+      "cost hold close updated no row",
+    );
+    await expect(closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })).rejects.toThrow(
+      "cost hold close updated no row",
+    );
+    // No cost row survives and the hold is still open.
+    expect(await state(s)).toEqual(before);
+    expect(job.logs).toEqual([]);
+  } finally {
+    await sql.raw(`drop trigger if exists ${name} on quota.cost_hold`).execute(admin);
+    await sql.raw(`drop function if exists public.${name}()`).execute(admin);
+    await admin.destroy();
+  }
+  const job = await reconcileJob();
+  expect(await closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(1);
+  await expectClosedAtMaximum(s, before);
+  await secondRunChangesNothing(s);
+});
+
+/**
+ * Holds a row lock in an open transaction on another connection while `during` runs; `then` runs
+ * in that same transaction after `during`, before it commits.
+ */
+async function whileHeld(
+  lock: (tx: Tx) => Promise<unknown>,
+  during: () => Promise<void>,
+  then: (tx: Tx) => Promise<unknown> = async () => {},
+) {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held: () => void = () => {};
+  const taken = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  const holder = db.transaction().execute(async (tx) => {
+    await lock(tx);
+    held();
+    await gate;
+    await then(tx);
+  });
+  await Promise.race([taken, holder]);
+  try {
+    await during();
+  } finally {
+    release();
+    await holder;
+  }
+}
+const WAITING = "still waiting" as const;
+/** The close's result, or WAITING if it has not ended within five seconds. */
+const withinFiveSeconds = <T>(work: Promise<T>) =>
+  Promise.race([work, sleep(5000).then(() => WAITING)]);
+
+// AC-1, AC-29 (3); finding E, order one: cancelSessionRuns locks the session's runs and only then
+// the account. While another transaction holds the run row, the close (which holds the account by
+// then) does not wait for it: it ends with nothing closed, no row and the hold open, and that other
+// transaction then takes the account and commits. The next run closes. The natural shape: a
+// processing run whose job row was purged, pointer null.
+it("does not wait for a run row another transaction holds, and closes on the next run", async () => {
+  const { s, flight } = await strandedAttempt("proc.process", "processing");
+  flight.open();
+  await flight.settled;
+  await purgeOwner(s);
+  const before = await state(s);
+  const job = await reconcileJob();
+  await whileHeld(
+    (tx) =>
+      tx
+        .selectFrom("proc.processing_run")
+        .select("id")
+        .where("id", "=", s.runId)
+        .forUpdate()
+        .execute(),
+    async () => {
+      expect(
+        await withinFiveSeconds(closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })),
+      ).toBe(0);
+      expect(await state(s)).toEqual(before);
+    },
+    // As cancelSessionRuns goes on to settleAllowance: the account, after the run.
+    (tx) => lockAccount(tx, s.x.ctx.userId),
+  );
+  expect(job.logs).toEqual([]);
+  const next = await reconcileJob();
+  expect(await closeUnownedHolds(next.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(1);
+  await expectClosedAtMaximum(s, before);
+  await secondRunChangesNothing(s);
+});
+
+// AC-1, AC-29 (3); finding E, order two: while another transaction holds the account (as cancelRun
+// does while it waits for a job row a sweep holds), the close, which holds its own job's row, does
+// not wait for the account: it ends with nothing closed, no row and the hold open. The next run
+// closes. The authority check still comes first and the account lock is still taken by lockAccount.
+it("does not wait for an account another transaction holds, and closes on the next run", async () => {
+  const { s, flight } = await strandedAttempt("media.tts", "needs_input");
+  flight.open();
+  await flight.settled;
+  const before = await state(s);
+  const [selected] = await unownedHoldAttempts(db, { userId: s.x.ctx.userId });
+  if (!selected) throw new Error("Expected a closable attempt");
+  const job = await reconcileJob();
+  await whileHeld(
+    (tx) => lockAccount(tx, s.x.ctx.userId),
+    async () => {
+      expect(await withinFiveSeconds(closeUnownedHold(job.ctx, selected, { env: ON }))).toBe(false);
+      expect(
+        await withinFiveSeconds(closeUnownedHolds(job.ctx, { env: ON, userId: s.x.ctx.userId })),
+      ).toBe(0);
+      expect(await state(s)).toEqual(before);
+    },
+  );
+  expect(job.logs).toEqual([]);
+  const next = await reconcileJob();
+  expect(await closeUnownedHolds(next.ctx, { env: ON, userId: s.x.ctx.userId })).toBe(1);
+  await expectClosedAtMaximum(s, before);
+  await secondRunChangesNothing(s);
+});
+
+// AC-12; finding A: the periodic entry passes every rejection to the job runner whatever its value,
+// so the runner fails the job as the base did. No database: a handle whose reads reject with a falsy
+// value, first in reconcileEndedJobRuns (switch off and on), then only in the hold close (switch on).
+it("passes a falsy rejection of the periodic reconciliation to the job runner", async () => {
+  const periodic = processingPeriodicJobs().find(
+    (entry) => entry.definition.kind === "proc.reconcile_ended_jobs",
+  );
+  if (!periodic) throw new Error("Expected the periodic reconciliation");
+  const context = (handle: unknown) =>
+    ({
+      db: handle,
+      now: () => new Date(),
+      job: { id: randomUUID(), attempt: 1 },
+      lease: { id: randomUUID(), token: randomUUID(), generation: 1 },
+      log: () => {},
+      step: async () => {
+        throw new Error("No step here");
+      },
+    }) as unknown as JobContext;
+  /** Reads that succeed with no rows for the first `reads` calls, then reject with `value`. */
+  const handle = (value: unknown, reads: number) => {
+    let calls = 0;
+    const empty: Record<string, unknown> = {};
+    for (const method of ["select", "where", "$if", "orderBy", "limit"])
+      empty[method] = () => empty;
+    empty.execute = async () => [];
+    return {
+      selectFrom() {
+        calls++;
+        if (calls > reads) throw value;
+        return empty;
+      },
+    };
+  };
+  for (const value of [0, false, ""]) {
+    for (const env of [OFF, ON]) {
+      switchState.env = { ...env };
+      await expect(periodic.definition.run({}, context(handle(value, 0)))).rejects.toBe(value);
+    }
+    switchState.env = { ...ON };
+    await expect(periodic.definition.run({}, context(handle(value, 1)))).rejects.toBe(value);
+    switchState.env = { ...OFF };
+    await expect(periodic.definition.run({}, context(handle(value, 1)))).resolves.toBeUndefined();
+  }
 });
 
 // AC-5, AC-18 (13), C1: two reconciliations at once write one row and one close.

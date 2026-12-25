@@ -1,6 +1,6 @@
 import { sql } from "kysely";
 import { z } from "zod";
-import { lockAccount } from "../acc";
+import { accountRowOf, lockAccount } from "../acc";
 import type { Database, Tx } from "../db";
 import {
   AppError,
@@ -409,7 +409,9 @@ export interface HoldCloseOptions {
  * reconciliation job's own claim. Off unless the switch is on (AC-11, AC-12). A context without a
  * claim, or with PLT's hand-made test mark, is refused before any write (`JobLeaseLost`): its claim
  * is the authority, never a stale lease of a worker. Under the locks job (this job's row), account,
- * run, attempt, then quota (as the runtime orders them), it reads again that no job owns the run,
+ * run, attempt, then quota (as the runtime orders them; account, run and attempt are taken without
+ * waiting, so the close never waits while it holds this job's row or the account, and a row
+ * another transaction holds means not closed this time), it reads again that no job owns the run,
  * that the attempt is still started or uncertain and, in the close, that the hold is still open;
  * the cost row and the hold's close then commit together. The attempt, the run, its last error and
  * any asset stay as they were, and no hook runs. True only when this call closed the hold; an
@@ -426,7 +428,19 @@ export async function closeUnownedHold(
   return job.db.transaction().execute(async (tx) => {
     // Refuses a missing lease or a test-marked context before any query (fail-closed).
     await assertJobAuthority(tx, lease);
+    // No wait while this job's row is held: a cancellation can hold the account and wait for a job
+    // row that a sweep holds while it waits for this job's row. ACC's own account row is taken with
+    // skip locked; a row another transaction holds, or no account row, means not closed this time
+    // (false), and the next periodic run selects the attempt again. lockAccount then finds the row
+    // already held by this transaction, so it does not wait, and keeps its own active-account check.
+    const account = await accountRowOf(tx, sql<string>`${ctx.userId}`)
+      .forUpdate()
+      .skipLocked()
+      .executeTakeFirst();
+    if (!account) return false;
     await lockAccount(tx, ctx.userId);
+    // No wait for the run either: cancelSessionRuns can hold the run and then wait for this
+    // account. A run another transaction holds reads as no run (false), as a missing run does.
     const run = await tx
       .selectFrom("proc.processing_run")
       .select([
@@ -440,6 +454,7 @@ export async function closeUnownedHold(
       .where("id", "=", attempt.runId)
       .where("user_id", "=", ctx.userId)
       .forUpdate()
+      .skipLocked()
       .executeTakeFirst();
     if (!run || !(UNOWNED_HOLD_RUN_STATES as readonly string[]).includes(run.state)) return false;
     // AC-9: read after the account and run locks, in this transaction.
@@ -449,7 +464,10 @@ export async function closeUnownedHold(
       .selectAll()
       .where("id", "=", attempt.attemptId)
       .where("run_id", "=", run.runId)
+      // A step holding the attempt holds this account too; skip locked only keeps the close from
+      // ever waiting here (not closed this time).
       .forUpdate()
+      .skipLocked()
       .executeTakeFirst();
     if (!current || !(UNRESOLVED_ATTEMPT_STATES as readonly string[]).includes(current.state))
       return false;
@@ -487,17 +505,18 @@ export async function closeUnownedHolds(
     ...(options.limit ? { limit: options.limit } : {}),
   });
   let closed = 0;
-  let failure: unknown;
+  // Kept whatever its value: a rejection with a falsy value is a failure too.
+  let failure: { error: unknown } | undefined;
   for (const attempt of candidates) {
     try {
       if (await closeUnownedHold(job, attempt, options)) closed++;
     } catch (error) {
       if (isJobLeaseLost(error)) throw error;
       if (error instanceof AppError && error.code === "not_found") continue;
-      failure ??= error;
+      failure ??= { error };
     }
   }
-  if (failure) throw failure;
+  if (failure) throw failure.error;
   return closed;
 }
 
@@ -523,23 +542,26 @@ export function processingPeriodicJobs(
         version: 1,
         payload: emptyPayload,
         async run(_payload, job) {
-          let failure: unknown;
+          // Every rejection is kept, whatever its value (0, false or "" included), as the base's
+          // direct await passed every rejection to the job runner.
+          let failure: { error: unknown } | undefined;
           try {
             await reconcileEndedJobRuns(job.db, job.now(), {
               afterClose: options.afterRunClosed,
               afterAuxiliaryClose: options.afterAuxiliaryClose,
             });
           } catch (error) {
-            failure = error;
+            failure = { error };
           }
           // P12-10 (AC-12, AC-14): the one entry of the hold close, in its own transactions, with
-          // this job's claim; off unless the switch is on. A failure of either is rethrown.
+          // this job's claim; off unless the switch is on. A failure of either is rethrown, the
+          // first one first.
           try {
             await closeUnownedHolds(job);
           } catch (error) {
-            failure ??= error;
+            failure ??= { error };
           }
-          if (failure) throw failure;
+          if (failure) throw failure.error;
         },
       },
     },
