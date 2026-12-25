@@ -61,6 +61,11 @@ export interface AccPreference {
   value: Json;
 }
 
+export interface AccSigninFence {
+  fenced_at: Generated<Timestamp>;
+  user_id: string;
+}
+
 export interface AccSignupIntent {
   adult_declared_at: Timestamp;
   consumed_at: Timestamp | null;
@@ -1199,6 +1204,7 @@ export interface DB {
   "acc.learning_profile": AccLearningProfile;
   "acc.learning_profile_history": AccLearningProfileHistory;
   "acc.preference": AccPreference;
+  "acc.signin_fence": AccSigninFence;
   "acc.signup_intent": AccSignupIntent;
   "acc.user_account": AccUserAccount;
   "aip.estimate_rate_revision": AipEstimateRateRevision;

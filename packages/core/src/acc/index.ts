@@ -43,6 +43,7 @@ export {
   DEFAULT_ACC_SETTINGS,
   readAccSettings,
 } from "./settings";
+export { claimSignInFence, lockSignIn, type SignInFenceClaim } from "./signin-fence";
 export {
   completeSignIn,
   createSignupIntent,
